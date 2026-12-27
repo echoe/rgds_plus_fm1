@@ -180,7 +180,7 @@ exec > log.txt 2>&1
 FW=$(ls firmware/*.fwsc 2>/dev/null | head -n1)
 [ -n "$FW" ] || { echo "Put a .fwsc file in $DIR/firmware"; exit 1; }
 chmod +x fm1-live
-SPEEDS=(50 60 70 85 100 110 120 130 140 240)
+SPEEDS=(50 60 70 85 100 140 240)
 SAVE="${FW%.fwsc}.speed"
 i=$(cat "$SAVE" 2>/dev/null || echo 1)
 export FM1_DISPLAY=1
@@ -218,7 +218,7 @@ use std::{fs, path::Path, process::Command, time::Duration};
 const HUB: &str = "https://thefirmwarehub.com/";
 const ROWS: usize = 11;
 const SORTS: [&str; 4] = ["Name", "Name Z-A", "Newest", "Author"];
-const MHZ: [&str; 7] = ["50", "60", "70", "85", "100", "140", "240"];
+const MHZ: [&str; 7] = ["50", "60", "70", "85", "100", "110", "120", "130", "140", "240"];
 fn speed(id: &str) -> Option<usize> {
     fs::read_to_string(format!("firmware/{id}.speed")).ok()?.trim().parse().ok().filter(|i| *i < MHZ.len())
 }
