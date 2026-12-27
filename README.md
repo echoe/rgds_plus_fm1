@@ -20,6 +20,8 @@ This is basically only useful to try and speed up additional parts of the emulat
 
 ## Notes on running:
 
+First load takes a while as it downloads the firmwarehub listing. Loads after this should load from cache.
+
 ### Screens
 
 If it's on the wrong screen, either add or remove the line 
@@ -104,3 +106,9 @@ Select + L1 / R1:	Slower or faster clock (restarts the firmware)
 - Perf-1
 - Shrub
 - Tessera
+
+## Changelog
+0.0.1 - first build, proving it actually does work
+0.0.2 - attempt to use second core differently in emulation. this failed and was reverted
+0.1.0 - gamepad controls
+0.1.1 - loading speed fix for menu

@@ -212,6 +212,7 @@ cp fm1-emu/LICENSE pkg/fm1emu/
 cat > "pkg/FM1 Emulator.sh" <<'RUN'
 #!/bin/bash
 DIR="$(cd "$(dirname "$0")" && pwd)/fm1emu"
+export FM1_DISPLAY=1
 cd "$DIR"
 exec > log.txt 2>&1
 FW=$(ls firmware/*.fwsc 2>/dev/null | head -n1)
@@ -220,7 +221,6 @@ chmod +x fm1-live
 SPEEDS=(50 60 70 85 100 140 240)
 SAVE="${FW%.fwsc}.speed"
 i=$(cat "$SAVE" 2>/dev/null || echo 1)
-export FM1_DISPLAY=1
 while true; do
   rm -f speed.step
   echo "emulated clock: ${SPEEDS[$i]} MHz"
@@ -315,8 +315,15 @@ fn main() -> Result<(), String> {
         }
         c.present();
     };
-    draw("Loading catalog...", &[], 0);
-    let online = curl(&format!("{HUB}catalog.json"), "catalog.new") && fs::rename("catalog.new", "catalog.json").is_ok();
+    // Show the saved catalog at once and refresh it for next time; wait only if there is none yet.
+    // The shell outlives the menu, so launching a firmware doesn't cut the refresh off.
+    let online = if Path::new("catalog.json").exists() {
+        let _ = Command::new("sh").args(["-c", "curl -fsSL --connect-timeout 15 --max-time 180 -o catalog.new.$$ \"$0\" && mv catalog.new.$$ catalog.json || rm -f catalog.new.$$"]).arg(format!("{HUB}catalog.json")).spawn();
+        true
+    } else {
+        draw("Loading catalog...", &[], 0);
+        curl(&format!("{HUB}catalog.json"), "catalog.new") && fs::rename("catalog.new", "catalog.json").is_ok()
+    };
     let cat: serde_json::Value = fs::read("catalog.json").ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
     let mut list: Vec<(String, String, String, String)> = cat["firmwares"].as_array().into_iter().flatten().filter_map(|e| {
         let id = e["id"].as_str()?;
@@ -347,12 +354,16 @@ fn main() -> Result<(), String> {
     own.sort();
     list.splice(0..0, own);
     let mut sel = 0usize;
+    // Which entries are installed, and their speeds: read from disk only when something changes
+    let mut disk: Vec<(bool, Option<usize>)> = Vec::new();
     let mut status = if list.is_empty() { "No catalog. Check Wi-Fi, B quits." } else if online { "A run  B quit  X tag  Y sort  Select view" } else { "Offline. A: run   B: quit" }.to_string();
     loop {
-        let has = |id: &str| Path::new(&format!("firmware/{id}.fwsc")).exists();
+        if disk.is_empty() {
+            disk = list.iter().map(|e| (Path::new(&format!("firmware/{}.fwsc", e.0)).exists(), speed(&e.0))).collect();
+        }
         let mut view: Vec<usize> = (0..list.len()).filter(|&i| {
             let id = &list[i].0;
-            (!mine || has(id)) && (tag == 0 || meta.get(id).is_some_and(|m| m.0.contains(&tags[tag - 1])))
+            (!mine || disk[i].0) && (tag == 0 || meta.get(id).is_some_and(|m| m.0.contains(&tags[tag - 1])))
         }).collect();
         view.sort_by_key(|&i| list[i].1.to_lowercase());
         match sort {
@@ -363,7 +374,7 @@ fn main() -> Result<(), String> {
         }
         sel = sel.min(view.len().saturating_sub(1));
         let head = format!("[{}]\t[Tag: {}]\t[{}]\n{status}", if mine { "Downloaded" } else { "All" }, if tag == 0 { "any" } else { &tags[tag - 1] }, SORTS[sort]);
-        let names: Vec<String> = view.iter().map(|&i| &list[i]).map(|e| format!("[{}] {}{}", speed(&e.0).map_or("Auto", |i| MHZ[i]), if Path::new(&format!("firmware/{}.fwsc", e.0)).exists() { "* " } else { "  " }, e.1)).collect();
+        let names: Vec<String> = view.iter().map(|&i| (&list[i], disk[i])).map(|(e, d)| format!("[{}] {}{}", d.1.map_or("Auto", |i| MHZ[i]), if d.0 { "* " } else { "  " }, e.1)).collect();
         draw(&head, &names, sel);
         let (mut step, mut go) = (0i64, false);
         for ev in pump.poll_iter() {
@@ -374,8 +385,8 @@ fn main() -> Result<(), String> {
                     B::X => { tag = (tag + 1) % (tags.len() + 1); sel = 0 }
                     B::Y => { sort = (sort + 1) % SORTS.len(); sel = 0 }
                     B::DPadUp => step = -1, B::DPadDown => step = 1,
-                    B::DPadLeft => if let Some(&i) = view.get(sel) { cycle(&list[i].0, -1) },
-                    B::DPadRight => if let Some(&i) = view.get(sel) { cycle(&list[i].0, 1) },
+                    B::DPadLeft => if let Some(&i) = view.get(sel) { { cycle(&list[i].0, -1); disk.clear() } },
+                    B::DPadRight => if let Some(&i) = view.get(sel) { cycle(&list[i].0, 1); disk.clear() },
                     B::LeftShoulder => step = -(ROWS as i64), B::RightShoulder => step = ROWS as i64,
                     B::B => go = true, _ => {}
                 },
@@ -387,7 +398,7 @@ fn main() -> Result<(), String> {
                 Event::MouseButtonDown { x, y, .. } if y >= 78 => {
                     let i = sel / ROWS * ROWS + ((y - 78) / 35) as usize;
                     if i >= view.len() { continue }
-                    if x < 90 { sel = i; cycle(&list[view[i]].0, 1) } else if i == sel { go = true } else { sel = i }
+                    if x < 90 { sel = i; cycle(&list[view[i]].0, 1); disk.clear() } else if i == sel { go = true } else { sel = i }
                 }
                 _ => {}
             }
@@ -442,5 +453,9 @@ FW=$(cat selected)
 ''' + body + "done\n"
     open(p, "w").write(s)
 PY
+# --- add metadata ---
+for f in screenshot.png screenshot.jpg cover.png cover.jpg port.json gameinfo.xml README.md; do
+  [ -f "$f" ] && cp -f "$f" pkg/fm1-emu
+done
 (cd pkg && zip -qr ../fm1emu_bananaos.zip .)
 echo "Done: fm1emu_bananaos.zip"
