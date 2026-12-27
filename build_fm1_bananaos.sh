@@ -117,10 +117,12 @@ impl Window {
 SHIM
 sed -i 's|^minifb = .*|minifb = { package = "minifb-sdl", path = "../minifb-sdl" }|' fm1-emu/crates/fm1-live/Cargo.toml
 
-# Profile-guided build: pass a firmware to train on (default: the first .fwsc here)
-TRAIN=${1:-$(ls ./*.fwsc 2>/dev/null | head -n1)}
-[ -f "$TRAIN" ] || { echo "Usage: $0 firmware.fwsc"; exit 1; }
-cp "$TRAIN" fm1-emu/train.fwsc
+# Profile-guided build: trains on the files you name, or every .fwsc in this folder
+shopt -s nullglob
+[ $# -gt 0 ] || set -- ./*.fwsc
+[ $# -gt 0 ] || { echo "Put at least one .fwsc file in this folder"; exit 1; }
+rm -rf fm1-emu/train; mkdir -p fm1-emu/train
+n=0; for f in "$@"; do n=$((n+1)); cp "$f" "fm1-emu/train/$n.fwsc"; echo "Training on: $f"; done
 
 # Remember decoded instructions (skipped if already applied)
 grep -q decode_uncached fm1-emu/crates/fm1-core/src/lib.rs || (cd fm1-emu && python3 - <<'PATCH'
@@ -146,6 +148,9 @@ open(p,'w').write(s)
 PATCH
 )
 
+# Longer turns between the two emulated cores (upstream: 1024). Build with SLICE=1024 to undo.
+sed -i "s/^pub const SLICE: u32 = [0-9]*;/pub const SLICE: u32 = ${SLICE:-4096};/" fm1-emu/crates/fm1-soc/src/machine.rs
+
 podman run --rm --platform linux/arm64 -v "$PWD/fm1-emu:/src:Z" -w /src docker.io/library/rust:1-bullseye bash -ec '
   printf "deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian bullseye-updates main\ndeb http://archive.debian.org/debian-security bullseye-security main\n" > /etc/apt/sources.list
   echo "Acquire::Check-Valid-Until false; Acquire::Retries 5;" > /etc/apt/apt.conf.d/99archive
@@ -160,7 +165,7 @@ podman run --rm --platform linux/arm64 -v "$PWD/fm1-emu:/src:Z" -w /src docker.i
   cc -c /tmp/stubs.c -o /tmp/stubs.o
   echo "PGO 1/3: instrumented build"; build "-Cprofile-generate=/src/pgo-data -Clink-arg=/tmp/stubs.o"
   echo "PGO 2/3: training run (slow under emulation)"
-  for mhz in 70 240; do ./target-arm64/release/fm1-live --fwsc train.fwsc --mhz $mhz --bench 3000; done
+  for fw in train/*.fwsc; do for mhz in 70 240; do ./target-arm64/release/fm1-live --fwsc "$fw" --mhz $mhz --bench 3000 || echo "training run failed: $fw"; done; done
   "$(rustc --print sysroot)"/lib/rustlib/aarch64-unknown-linux-gnu/bin/llvm-profdata merge -o /src/pgo-data/merged.profdata /src/pgo-data/*.profraw
   echo "PGO 3/3: optimized build"; build "-Cprofile-use=/src/pgo-data/merged.profdata"'
 
@@ -175,7 +180,7 @@ exec > log.txt 2>&1
 FW=$(ls firmware/*.fwsc 2>/dev/null | head -n1)
 [ -n "$FW" ] || { echo "Put a .fwsc file in $DIR/firmware"; exit 1; }
 chmod +x fm1-live
-SPEEDS=(50 60 70 85 100 140 240)
+SPEEDS=(50 60 70 85 100 110 120 130 140 240)
 SAVE="${FW%.fwsc}.speed"
 i=$(cat "$SAVE" 2>/dev/null || echo 1)
 export FM1_DISPLAY=1
@@ -211,7 +216,8 @@ cat > fm1-menu/src/main.rs <<'EOF'
 use sdl2::{controller::Button as B, event::Event, keyboard::Keycode as K, pixels::Color, rect::Rect};
 use std::{fs, path::Path, process::Command, time::Duration};
 const HUB: &str = "https://thefirmwarehub.com/";
-const ROWS: usize = 12;
+const ROWS: usize = 11;
+const SORTS: [&str; 4] = ["Name", "Name Z-A", "Newest", "Author"];
 const MHZ: [&str; 7] = ["50", "60", "70", "85", "100", "140", "240"];
 fn speed(id: &str) -> Option<usize> {
     fs::read_to_string(format!("firmware/{id}.speed")).ok()?.trim().parse().ok().filter(|i| *i < MHZ.len())
@@ -255,16 +261,20 @@ fn main() -> Result<(), String> {
     let mut draw = |status: &str, names: &[String], sel: usize| {
         c.set_draw_color(Color::RGB(16, 18, 24));
         c.clear();
-        let mut text = |s: &str, y: i32, col: Color| {
+        let mut text = |s: &str, x: i32, y: i32, col: Color| {
             if let Ok(t) = font.render(if s.is_empty() { " " } else { s }).blended(col).map_err(|e| e.to_string()).and_then(|f| tc.create_texture_from_surface(f).map_err(|e| e.to_string())) {
                 let q = t.query();
-                let _ = c.copy(&t, None, Rect::new(12, y, q.width.min(616), q.height));
+                let _ = c.copy(&t, None, Rect::new(x, y, q.width.min((628 - x) as u32), q.height));
             }
         };
-        text(status, 8, Color::RGB(255, 190, 60));
+        for (line, l) in status.split('\n').enumerate() {
+            for (col, part) in l.split('\t').enumerate() {
+                text(part, 12 + col as i32 * 210, 8 + line as i32 * 34, Color::RGB(255, 190, 60));
+            }
+        }
         let top = sel / ROWS * ROWS;
         for (row, n) in names.iter().skip(top).take(ROWS).enumerate() {
-            text(n, 48 + row as i32 * 35, if top + row == sel { Color::RGB(90, 230, 140) } else { Color::RGB(220, 220, 220) });
+            text(n, 12, 78 + row as i32 * 35, if top + row == sel { Color::RGB(90, 230, 140) } else { Color::RGB(220, 220, 220) });
         }
         c.present();
     };
@@ -277,6 +287,20 @@ fn main() -> Result<(), String> {
         let name = format!("{} {}", e["name"].as_str().unwrap_or(id), e["version"].as_str().unwrap_or(""));
         Some((id.into(), name, e["pkg"].as_str()?.into(), e["sha256"].as_str()?.into()))
     }).collect();
+    // id -> (tags, author, date). The catalog's tags are in "kind": a string or a list.
+    let meta: std::collections::HashMap<String, (Vec<String>, String, String)> = cat["firmwares"].as_array().into_iter().flatten().filter_map(|e| {
+        let low = |v: &serde_json::Value| v.as_str().unwrap_or("").to_lowercase();
+        let tags = match &e["kind"] {
+            serde_json::Value::Array(a) => a.iter().map(low).collect(),
+            v => low(v).split(',').map(|t| t.trim().to_string()).collect::<Vec<_>>(),
+        };
+        let date = e["date"].as_str().or(e["added"].as_str()).unwrap_or("").to_string();
+        Some((e["id"].as_str()?.to_string(), (tags.into_iter().filter(|t| !t.is_empty()).collect(), low(&e["author"]), date)))
+    }).collect();
+    let mut tags: Vec<String> = meta.values().flat_map(|m| m.0.clone()).collect();
+    tags.sort();
+    tags.dedup();
+    let (mut mine, mut tag, mut sort) = (false, 0usize, 0usize);
     // Sideloaded: any .fwsc in firmware/ that isn't a catalog download, listed first
     let mut own: Vec<(String, String, String, String)> = fs::read_dir("firmware").into_iter().flatten().flatten().filter_map(|f| {
         let id = f.file_name().to_str()?.strip_suffix(".fwsc")?.to_string();
@@ -286,33 +310,54 @@ fn main() -> Result<(), String> {
     own.sort();
     list.splice(0..0, own);
     let mut sel = 0usize;
-    let mut status = if list.is_empty() { "No catalog. Check Wi-Fi, B quits." } else if online { "A: run   Left/Right: speed   B: quit" } else { "Offline. A: run   B: quit" }.to_string();
+    let mut status = if list.is_empty() { "No catalog. Check Wi-Fi, B quits." } else if online { "A run  B quit  X tag  Y sort  Select view" } else { "Offline. A: run   B: quit" }.to_string();
     loop {
-        let names: Vec<String> = list.iter().map(|e| format!("[{}] {}{}", speed(&e.0).map_or("Auto", |i| MHZ[i]), if Path::new(&format!("firmware/{}.fwsc", e.0)).exists() { "* " } else { "  " }, e.1)).collect();
-        draw(&status, &names, sel);
+        let has = |id: &str| Path::new(&format!("firmware/{id}.fwsc")).exists();
+        let mut view: Vec<usize> = (0..list.len()).filter(|&i| {
+            let id = &list[i].0;
+            (!mine || has(id)) && (tag == 0 || meta.get(id).is_some_and(|m| m.0.contains(&tags[tag - 1])))
+        }).collect();
+        view.sort_by_key(|&i| list[i].1.to_lowercase());
+        match sort {
+            1 => view.reverse(),
+            2 => view.sort_by(|&a, &b| meta.get(&list[b].0).map(|m| &m.2).cmp(&meta.get(&list[a].0).map(|m| &m.2))),
+            3 => view.sort_by_key(|&i| meta.get(&list[i].0).map(|m| m.1.clone()).unwrap_or_default()),
+            _ => {}
+        }
+        sel = sel.min(view.len().saturating_sub(1));
+        let head = format!("[{}]\t[Tag: {}]\t[{}]\n{status}", if mine { "Downloaded" } else { "All" }, if tag == 0 { "any" } else { &tags[tag - 1] }, SORTS[sort]);
+        let names: Vec<String> = view.iter().map(|&i| &list[i]).map(|e| format!("[{}] {}{}", speed(&e.0).map_or("Auto", |i| MHZ[i]), if Path::new(&format!("firmware/{}.fwsc", e.0)).exists() { "* " } else { "  " }, e.1)).collect();
+        draw(&head, &names, sel);
         let (mut step, mut go) = (0i64, false);
         for ev in pump.poll_iter() {
             match ev {
                 Event::Quit { .. } | Event::KeyDown { keycode: Some(K::Escape), .. } | Event::ControllerButtonDown { button: B::A, .. } => return Ok(()),
                 Event::ControllerButtonDown { button, .. } => match button {
+                    B::Back => { mine = !mine; sel = 0 }
+                    B::X => { tag = (tag + 1) % (tags.len() + 1); sel = 0 }
+                    B::Y => { sort = (sort + 1) % SORTS.len(); sel = 0 }
                     B::DPadUp => step = -1, B::DPadDown => step = 1,
-                    B::DPadLeft => if let Some(e) = list.get(sel) { cycle(&e.0, -1) },
-                    B::DPadRight => if let Some(e) = list.get(sel) { cycle(&e.0, 1) },
+                    B::DPadLeft => if let Some(&i) = view.get(sel) { cycle(&list[i].0, -1) },
+                    B::DPadRight => if let Some(&i) = view.get(sel) { cycle(&list[i].0, 1) },
                     B::LeftShoulder => step = -(ROWS as i64), B::RightShoulder => step = ROWS as i64,
                     B::B => go = true, _ => {}
                 },
                 // Touch: first tap selects, second tap runs
-                Event::MouseButtonDown { x, y, .. } if y >= 48 => {
-                    let i = sel / ROWS * ROWS + ((y - 48) / 35) as usize;
-                    if i >= list.len() { continue }
-                    if x < 90 { sel = i; cycle(&list[i].0, 1) } else if i == sel { go = true } else { sel = i }
+                Event::MouseButtonDown { x, y, .. } if y < 42 => {
+                    if x < 215 { mine = !mine } else if x < 425 { tag = (tag + 1) % (tags.len() + 1) } else { sort = (sort + 1) % SORTS.len() }
+                    sel = 0;
+                }
+                Event::MouseButtonDown { x, y, .. } if y >= 78 => {
+                    let i = sel / ROWS * ROWS + ((y - 78) / 35) as usize;
+                    if i >= view.len() { continue }
+                    if x < 90 { sel = i; cycle(&list[view[i]].0, 1) } else if i == sel { go = true } else { sel = i }
                 }
                 _ => {}
             }
         }
-        sel = (sel as i64 + step).clamp(0, list.len().saturating_sub(1) as i64) as usize;
-        if go && !list.is_empty() {
-            let (id, _, pkg, sha) = &list[sel];
+        sel = (sel as i64 + step).clamp(0, view.len().saturating_sub(1) as i64) as usize;
+        if go && sel < view.len() {
+            let (id, _, pkg, sha) = &list[view[sel]];
             let fw = format!("firmware/{id}.fwsc");
             if !Path::new(&fw).exists() {
                 draw("Downloading...", &names, sel);
