@@ -1,0 +1,480 @@
+#!/bin/bash
+# Builds the FM-1 emulator as a PortMaster port for aarch64 handhelds.
+#
+#   bash build_fm1.sh [firmware.fwsc ...]
+#
+# Named firmware (or every .fwsc here) is used only to optimize the emulator.
+# Optional, beside this script: gameinfo.xml and fm1-view.png.
+# Needs: git, podman, zip, python3 (plus qemu-user-static on x86).
+set -euo pipefail
+shopt -s nullglob
+
+# ---- 1. Training firmware ---------------------------------------------------
+[ $# -gt 0 ] || set -- ./*.fwsc
+[ $# -gt 0 ] || { echo "Put at least one .fwsc file in this folder"; exit 1; }
+
+# ---- 2. Emulator source, pinned --------------------------------------------
+[ -d fm1-emu ] || git clone https://github.com/joakimeriksson/fm1-emu
+git -C fm1-emu checkout -qf 80943d6
+rm -rf fm1-emu/train; mkdir -p fm1-emu/train fm1-emu/crates/minifb-sdl/src fm1-menu/src
+n=0; for f in "$@"; do n=$((n+1)); cp "$f" "fm1-emu/train/$n.fwsc"; done
+
+# ---- 3. SDL2 window and gamepad pointer (replaces minifb) -------------------
+cat > fm1-emu/crates/minifb-sdl/Cargo.toml <<'SHIM'
+[package]
+name = "minifb-sdl"
+version = "0.1.0"
+edition = "2021"
+[lib]
+name = "minifb"
+[dependencies]
+sdl2 = { version = "0.37", features = ["unsafe_textures"] }
+SHIM
+cat > fm1-emu/crates/minifb-sdl/src/lib.rs <<'SHIM'
+//! The part of minifb's API that fm1-live uses, on SDL2.
+use sdl2::{controller::{Button, GameController}, event::Event, keyboard::Scancode as S, pixels::PixelFormatEnum as P, render::*};
+use std::time::{Duration, Instant};
+macro_rules! keys { ($($k:ident=$s:ident),*) => {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)] pub enum Key { $($k),* }
+    const KEYS: &[(Key, S)] = &[$((Key::$k, S::$s)),*];
+}}
+keys!(A=A,D=D,E=E,F=F,G=G,H=H,J=J,K=K,L=L,O=O,P=P,S=S,T=T,U=U,W=W,X=X,Y=Y,Z=Z,
+ Key0=Num0,Key1=Num1,Key2=Num2,Key3=Num3,Key4=Num4,Key5=Num5,Key6=Num6,Key7=Num7,Key8=Num8,Key9=Num9,
+ F1=F1,F2=F2,F3=F3,F4=F4,Apostrophe=Apostrophe,Backspace=Backspace,Comma=Comma,Delete=Delete,Down=Down,Up=Up,Left=Left,Right=Right,
+ Escape=Escape,LeftShift=LShift,RightShift=RShift,Period=Period,Semicolon=Semicolon,Space=Space);
+#[derive(Clone, Copy, PartialEq)] pub enum KeyRepeat { Yes, No }
+#[derive(Clone, Copy)] pub enum MouseButton { Left, Right }
+#[derive(Clone, Copy)] pub enum MouseMode { Pass, Clamp }
+#[derive(Clone, Copy, Default)] pub enum ScaleMode { #[default] UpperLeft }
+#[derive(Default)] pub struct WindowOptions { pub resize: bool, pub scale_mode: ScaleMode }
+
+pub struct Window {
+    tex: Option<(Texture, usize, usize)>, canvas: WindowCanvas, pump: sdl2::EventPump, _pad: Vec<GameController>,
+    size: (usize, usize), open: bool, down: Vec<Key>, pressed: Vec<(Key, bool)>,
+    mouse: (f32, f32), buttons: [bool; 2], wheel: f32, frame: Duration, last: Instant, cursor: bool, held: f32,
+}
+impl Window {
+    pub fn new(title: &str, w: usize, h: usize, _o: WindowOptions) -> Result<Self, String> {
+        let sdl = sdl2::init()?;
+        let video = sdl.video()?;
+        let screen: i32 = std::env::var("FM1_DISPLAY").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let b = video.display_bounds(screen.min(video.num_video_displays()? - 1))?;
+        let win = video.window(title, b.width(), b.height()).position(b.x(), b.y()).fullscreen_desktop().build().map_err(|e| e.to_string())?;
+        eprintln!("SDL video: {}, screens: {}", video.current_video_driver(), video.num_video_displays()?);
+        let canvas = win.into_canvas().build().map_err(|e| e.to_string())?;
+        let gc = sdl.game_controller()?;
+        let pad = (0..gc.num_joysticks()?).filter_map(|i| gc.open(i).ok()).collect();
+        Ok(Window { tex: None, canvas, pump: sdl.event_pump()?, _pad: pad, size: (w, h), open: true, down: vec![], pressed: vec![],
+            mouse: (0.0, 0.0), buttons: [false; 2], wheel: 0.0, frame: Duration::from_millis(33), last: Instant::now(), cursor: false, held: 0.0 })
+    }
+    pub fn update_with_buffer(&mut self, buf: &[u32], w: usize, h: usize) -> Result<(), String> {
+        if self.tex.as_ref().map_or(true, |t| (t.1, t.2) != (w, h)) {
+            self.canvas.set_logical_size(w as u32, h as u32).map_err(|e| e.to_string())?;
+            let t = self.canvas.texture_creator().create_texture_streaming(P::RGB888, w as u32, h as u32).map_err(|e| e.to_string())?;
+            self.tex = Some((t, w, h));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, w * h * 4) };
+        let t = &mut self.tex.as_mut().unwrap().0;
+        t.update(None, bytes, w * 4).map_err(|e| e.to_string())?;
+        self.canvas.set_draw_color(sdl2::pixels::Color::RGB(0, 0, 0));
+        self.canvas.clear();
+        self.canvas.copy(t, None, None)?;
+        if self.cursor {
+            // Gamepad pointer: a ring-like square, dark outline around yellow
+            let (x, y, r) = (self.mouse.0 as i32, self.mouse.1 as i32, (w as i32 / 80).max(6));
+            for (d, col) in [(0, (0, 0, 0)), (1, (255, 220, 0)), (2, (255, 220, 0)), (3, (0, 0, 0))] {
+                self.canvas.set_draw_color(sdl2::pixels::Color::RGB(col.0, col.1, col.2));
+                self.canvas.draw_rect(sdl2::rect::Rect::new(x - r + d, y - r + d, (2 * (r - d)) as u32, (2 * (r - d)) as u32))?;
+            }
+        }
+        self.canvas.present();
+        std::thread::sleep(self.frame.saturating_sub(self.last.elapsed()));
+        self.last = Instant::now();
+        self.poll();
+        Ok(())
+    }
+    fn poll(&mut self) {
+        self.pressed.clear();
+        self.wheel = 0.0;
+        let key = |s: S| KEYS.iter().find(|k| k.1 == s).map(|k| k.0);
+        for e in self.pump.poll_iter() {
+            match e {
+                Event::Quit { .. } => self.open = false,
+                Event::KeyDown { scancode: Some(s), repeat, .. } => if let Some(k) = key(s) {
+                    if !repeat { self.down.push(k); }
+                    self.pressed.push((k, repeat));
+                },
+                Event::KeyUp { scancode: Some(s), .. } => if let Some(k) = key(s) { self.down.retain(|d| *d != k); },
+                Event::MouseMotion { x, y, .. } => self.mouse = (x as f32, y as f32),
+                Event::MouseButtonDown { x, y, .. } | Event::MouseButtonUp { x, y, .. } => {
+                    self.mouse = (x as f32, y as f32);
+                }
+                Event::MouseWheel { y, .. } => self.wheel += y as f32,
+                Event::ControllerButtonDown { button: Button::Start, .. } => {
+                    if self._pad.iter().any(|p| p.button(Button::Back)) { self.open = false; }
+                }
+                Event::ControllerButtonDown { button: b @ (Button::LeftShoulder | Button::RightShoulder), .. } => {
+                    if self._pad.iter().any(|p| p.button(Button::Back)) {
+                        let _ = std::fs::write("speed.step", if b == Button::RightShoulder { "1" } else { "-1" });
+                        self.open = false;
+                    } else {
+                        // Without Select: turn the knob under the pointer
+                        self.wheel += if b == Button::RightShoulder { 1.0 } else { -1.0 };
+                    }
+                }
+                Event::ControllerButtonDown { button: Button::Y, .. } => self.pressed.push((Key::Space, false)),
+                _ => {}
+            }
+        }
+        let m = self.pump.mouse_state();
+        // D-pad or left stick moves the pointer, speeding up while held; A (reported as B) clicks
+        use sdl2::controller::Axis;
+        let (mut dx, mut dy, mut click, mut play) = (0.0f32, 0.0f32, false, false);
+        for p in &self._pad {
+            let on = |b| p.button(b) as i32 as f32;
+            let stick = |a| { let v = p.axis(a) as f32 / 32767.0; if v.abs() > 0.25 { v } else { 0.0 } };
+            dx += on(Button::DPadRight) - on(Button::DPadLeft) + stick(Axis::LeftX);
+            dy += on(Button::DPadDown) - on(Button::DPadUp) + stick(Axis::LeftY);
+            click |= p.button(if std::env::var("FM1_SWAP_AB").is_ok_and(|v| v == "0") { Button::A } else { Button::B });
+            play |= p.button(Button::Y);
+        }
+        // Y holds PLAY (the emulator's Space key) for as long as it is down
+        if play && !self.down.contains(&Key::Space) { self.down.push(Key::Space); self.cursor = true; }
+        if !play && self.pressed.iter().all(|k| k.0 != Key::Space) && !self.pump.keyboard_state().is_scancode_pressed(S::Space) {
+            self.down.retain(|k| *k != Key::Space);
+        }
+        self.held = if dx == 0.0 && dy == 0.0 { 0.0 } else { (self.held + 1.0).min(20.0) };
+        if self.held > 0.0 || click {
+            self.cursor = true;
+            let (w, h) = self.tex.as_ref().map_or(self.size, |t| (t.1, t.2));
+            let step = (2.0 + self.held * 0.6) * w as f32 / 640.0;
+            self.mouse.0 = (self.mouse.0 + dx.clamp(-1.0, 1.0) * step).clamp(0.0, w as f32 - 1.0);
+            self.mouse.1 = (self.mouse.1 + dy.clamp(-1.0, 1.0) * step).clamp(0.0, h as f32 - 1.0);
+        }
+        self.buttons = [m.left() || click, m.right()];
+    }
+    pub fn is_open(&self) -> bool { self.open }
+    pub fn get_size(&self) -> (usize, usize) { self.size }
+    pub fn set_title(&mut self, t: &str) { let _ = self.canvas.window_mut().set_title(t); }
+    pub fn set_position(&mut self, _x: isize, _y: isize) {}
+    pub fn set_target_fps(&mut self, fps: usize) { self.frame = Duration::from_millis(1000 / fps.clamp(1, 30) as u64); }
+    pub fn get_keys(&self) -> Vec<Key> { self.down.clone() }
+    pub fn is_key_down(&self, k: Key) -> bool { self.down.contains(&k) }
+    pub fn get_keys_pressed(&self, r: KeyRepeat) -> Vec<Key> { self.pressed.iter().filter(|p| r == KeyRepeat::Yes || !p.1).map(|p| p.0).collect() }
+    pub fn is_key_pressed(&self, k: Key, r: KeyRepeat) -> bool { self.get_keys_pressed(r).contains(&k) }
+    pub fn get_mouse_down(&self, b: MouseButton) -> bool { self.buttons[b as usize] }
+    pub fn get_mouse_pos(&self, _m: MouseMode) -> Option<(f32, f32)> { Some(self.mouse) }
+    pub fn get_scroll_wheel(&self) -> Option<(f32, f32)> { (self.wheel != 0.0).then_some((0.0, self.wheel)) }
+}
+SHIM
+sed -i 's|^minifb = .*|minifb = { package = "minifb-sdl", path = "../minifb-sdl" }|' fm1-emu/crates/fm1-live/Cargo.toml
+
+# ---- 4. Speed patch: remember decoded instructions --------------------------
+(cd fm1-emu && python3 - <<'PATCH'
+p='crates/fm1-core/src/lib.rs'; s=open(p).read()
+old='fn decode_any(win: u64, pc: u32) -> Result<fm1_isa::Instruction, fm1_isa::DecodeError> {\n'
+assert old in s
+s=s.replace(old,'''// Decoding depends on the word alone (pc is only recorded), so remember recent results.
+fn decode_any(win: u64, pc: u32) -> Result<fm1_isa::Instruction, fm1_isa::DecodeError> {
+    thread_local!(static SEEN: std::cell::RefCell<Vec<Option<(u64, fm1_isa::Instruction)>>> = std::cell::RefCell::new(vec![None; 8192]));
+    let slot = (win.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51) as usize;
+    SEEN.with(|seen| {
+        if let Some((w, i)) = &seen.borrow()[slot] {
+            if *w == win { let mut i = i.clone(); i.addr = pc; return Ok(i); }
+        }
+        let i = decode_uncached(win, pc)?;
+        seen.borrow_mut()[slot] = Some((win, i.clone()));
+        Ok(i)
+    })
+}
+fn decode_uncached(win: u64, pc: u32) -> Result<fm1_isa::Instruction, fm1_isa::DecodeError> {
+''',1)
+open(p,'w').write(s)
+PATCH
+)
+
+# ---- 5. Firmware Hub menu ---------------------------------------------------
+cat > fm1-menu/Cargo.toml <<'EOF'
+[package]
+name = "fm1-menu"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+sdl2 = { version = "0.37", features = ["ttf"] }
+serde_json = "1"
+EOF
+cat > fm1-menu/src/main.rs <<'EOF'
+use sdl2::{controller::Button as B, event::Event, keyboard::Keycode as K, pixels::Color, rect::Rect};
+use std::{fs, path::Path, process::Command, time::Duration};
+const HUB: &str = "https://thefirmwarehub.com/";
+const ROWS: usize = 11;
+const SORTS: [&str; 4] = ["Name", "Name Z-A", "Newest", "Author"];
+const MHZ: [&str; 10] = ["50", "60", "70", "85", "100", "110", "120", "130", "140", "240"];
+fn speed(id: &str) -> Option<usize> {
+    fs::read_to_string(format!("firmware/{id}.speed")).ok()?.trim().parse().ok().filter(|i| *i < MHZ.len())
+}
+// Step the saved clock: Auto, then each speed, then Auto again.
+fn cycle(id: &str, by: i64) {
+    let n = MHZ.len() as i64 + 1;
+    let next = (speed(id).map_or(0, |i| i as i64 + 1) + by).rem_euclid(n);
+    let path = format!("firmware/{id}.speed");
+    if next == 0 { let _ = fs::remove_file(path); } else { let _ = fs::write(path, (next - 1).to_string()); }
+}
+fn curl(url: &str, out: &str) -> bool {
+    Command::new("curl").args(["-fsSL", "--connect-timeout", "15", "--max-time", "180", "-o", out, url]).status().is_ok_and(|s| s.success())
+}
+// Fastest of these clocks that benchmarks at real time; the number is the launcher's speed index.
+fn tune(fw: &str) -> usize {
+    for (mhz, i) in [("100", 4), ("70", 2), ("60", 1)] {
+        let o = Command::new("./fm1-live").args(["--fwsc", fw, "--mhz", mhz, "--bench", "2000"]).output();
+        let t = o.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let r = t.split("s wall: ").nth(1).and_then(|s| s.split('x').next()).and_then(|s| s.parse::<f32>().ok());
+        if r.is_some_and(|r| r >= 1.0) { return i; }
+    }
+    0
+}
+fn main() -> Result<(), String> {
+    let _ = fs::create_dir_all("firmware");
+    let _ = fs::remove_file("selected");
+    let sdl = sdl2::init()?;
+    let video = sdl.video()?;
+    let d = std::env::var("FM1_DISPLAY").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let b = video.display_bounds(d.min(video.num_video_displays()? - 1))?;
+    let win = video.window("FM1", 640, 480).position(b.x(), b.y()).fullscreen_desktop().build().map_err(|e| e.to_string())?;
+    let mut c = win.into_canvas().build().map_err(|e| e.to_string())?;
+    c.set_logical_size(640, 480).map_err(|e| e.to_string())?;
+    let tc = c.texture_creator();
+    let ttf = sdl2::ttf::init().map_err(|e| e.to_string())?;
+    let font = ttf.load_font("font.ttf", 22)?;
+    let gc = sdl.game_controller()?;
+    let _pads: Vec<_> = (0..gc.num_joysticks()?).filter_map(|i| gc.open(i).ok()).collect();
+    let mut pump = sdl.event_pump()?;
+    let swap = !std::env::var("FM1_SWAP_AB").is_ok_and(|v| v == "0");
+    let (ok, other) = if swap { (B::B, B::A) } else { (B::A, B::B) };
+    let mut draw = |status: &str, names: &[String], sel: usize| {
+        c.set_draw_color(Color::RGB(16, 18, 24));
+        c.clear();
+        let mut text = |s: &str, x: i32, y: i32, col: Color| {
+            if let Ok(t) = font.render(if s.is_empty() { " " } else { s }).blended(col).map_err(|e| e.to_string()).and_then(|f| tc.create_texture_from_surface(f).map_err(|e| e.to_string())) {
+                let q = t.query();
+                let _ = c.copy(&t, None, Rect::new(x, y, q.width.min((628 - x) as u32), q.height));
+            }
+        };
+        for (line, l) in status.split('\n').enumerate() {
+            for (col, part) in l.split('\t').enumerate() {
+                text(part, 12 + col as i32 * 210, 8 + line as i32 * 34, Color::RGB(255, 190, 60));
+            }
+        }
+        let top = sel / ROWS * ROWS;
+        for (row, n) in names.iter().skip(top).take(ROWS).enumerate() {
+            text(n, 12, 78 + row as i32 * 35, if top + row == sel { Color::RGB(90, 230, 140) } else { Color::RGB(220, 220, 220) });
+        }
+        c.present();
+    };
+    // Show the saved catalog at once and refresh it for next time; wait only if there is none yet.
+    // The shell outlives the menu, so launching a firmware doesn't cut the refresh off.
+    let online = if Path::new("catalog.json").exists() {
+        let _ = Command::new("sh").args(["-c", "curl -fsSL --connect-timeout 15 --max-time 180 -o catalog.new.$$ \"$0\" && mv catalog.new.$$ catalog.json || rm -f catalog.new.$$"]).arg(format!("{HUB}catalog.json")).spawn();
+        true
+    } else {
+        draw("Loading catalog...", &[], 0);
+        curl(&format!("{HUB}catalog.json"), "catalog.new") && fs::rename("catalog.new", "catalog.json").is_ok()
+    };
+    let cat: serde_json::Value = fs::read("catalog.json").ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+    let mut list: Vec<(String, String, String, String)> = cat["firmwares"].as_array().into_iter().flatten().filter_map(|e| {
+        let id = e["id"].as_str()?;
+        if !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { return None; }
+        let name = format!("{} {}", e["name"].as_str().unwrap_or(id), e["version"].as_str().unwrap_or(""));
+        Some((id.into(), name, e["pkg"].as_str()?.into(), e["sha256"].as_str()?.into()))
+    }).collect();
+    // id -> (tags, author, date). The catalog's tags are in "kind": a string or a list.
+    let meta: std::collections::HashMap<String, (Vec<String>, String, String)> = cat["firmwares"].as_array().into_iter().flatten().filter_map(|e| {
+        let low = |v: &serde_json::Value| v.as_str().unwrap_or("").to_lowercase();
+        let tags = match &e["kind"] {
+            serde_json::Value::Array(a) => a.iter().map(low).collect(),
+            v => low(v).split(',').map(|t| t.trim().to_string()).collect::<Vec<_>>(),
+        };
+        let date = e["date"].as_str().or(e["added"].as_str()).unwrap_or("").to_string();
+        Some((e["id"].as_str()?.to_string(), (tags.into_iter().filter(|t| !t.is_empty()).collect(), low(&e["author"]), date)))
+    }).collect();
+    let mut tags: Vec<String> = meta.values().flat_map(|m| m.0.clone()).collect();
+    tags.sort();
+    tags.dedup();
+    let (mut mine, mut tag, mut sort) = (false, 0usize, 0usize);
+    // Sideloaded: any .fwsc in firmware/ that isn't a catalog download, listed first
+    let mut own: Vec<(String, String, String, String)> = fs::read_dir("firmware").into_iter().flatten().flatten().filter_map(|f| {
+        let id = f.file_name().to_str()?.strip_suffix(".fwsc")?.to_string();
+        if list.iter().any(|e| e.0 == id) { return None; }
+        Some((id.clone(), format!("{id} (yours)"), String::new(), String::new()))
+    }).collect();
+    own.sort();
+    list.splice(0..0, own);
+    let mut sel = 0usize;
+    // Which entries are installed, and their speeds: read from disk only when something changes
+    let mut disk: Vec<(bool, Option<usize>)> = Vec::new();
+    let mut status = if list.is_empty() { "No catalog. Check Wi-Fi, B quits." } else if online { "A run  B quit  X tag  Y sort  Select view" } else { "Offline. A: run   B: quit" }.to_string();
+    loop {
+        if disk.is_empty() {
+            disk = list.iter().map(|e| (Path::new(&format!("firmware/{}.fwsc", e.0)).exists(), speed(&e.0))).collect();
+        }
+        let mut view: Vec<usize> = (0..list.len()).filter(|&i| {
+            let id = &list[i].0;
+            (!mine || disk[i].0) && (tag == 0 || meta.get(id).is_some_and(|m| m.0.contains(&tags[tag - 1])))
+        }).collect();
+        view.sort_by_key(|&i| list[i].1.to_lowercase());
+        match sort {
+            1 => view.reverse(),
+            2 => view.sort_by(|&a, &b| meta.get(&list[b].0).map(|m| &m.2).cmp(&meta.get(&list[a].0).map(|m| &m.2))),
+            3 => view.sort_by_key(|&i| meta.get(&list[i].0).map(|m| m.1.clone()).unwrap_or_default()),
+            _ => {}
+        }
+        sel = sel.min(view.len().saturating_sub(1));
+        let head = format!("[{}]\t[Tag: {}]\t[{}]\n{status}", if mine { "Downloaded" } else { "All" }, if tag == 0 { "any" } else { &tags[tag - 1] }, SORTS[sort]);
+        let names: Vec<String> = view.iter().map(|&i| (&list[i], disk[i])).map(|(e, d)| format!("[{}] {}{}", d.1.map_or("Auto", |i| MHZ[i]), if d.0 { "* " } else { "  " }, e.1)).collect();
+        draw(&head, &names, sel);
+        let (mut step, mut go) = (0i64, false);
+        for ev in pump.poll_iter() {
+            match ev {
+                Event::Quit { .. } | Event::KeyDown { keycode: Some(K::Escape), .. } => return Ok(()),
+                Event::ControllerButtonDown { button, .. } if button == other => return Ok(()),
+                Event::ControllerButtonDown { button, .. } => match button {
+                    B::Back => { mine = !mine; sel = 0 }
+                    B::X => { tag = (tag + 1) % (tags.len() + 1); sel = 0 }
+                    B::Y => { sort = (sort + 1) % SORTS.len(); sel = 0 }
+                    B::DPadUp => step = -1, B::DPadDown => step = 1,
+                    B::DPadLeft => if let Some(&i) = view.get(sel) { { cycle(&list[i].0, -1); disk.clear() } },
+                    B::DPadRight => if let Some(&i) = view.get(sel) { cycle(&list[i].0, 1); disk.clear() },
+                    B::LeftShoulder => step = -(ROWS as i64), B::RightShoulder => step = ROWS as i64,
+                    b if b == ok => go = true, _ => {}
+                },
+                // Touch: first tap selects, second tap runs
+                Event::MouseButtonDown { x, y, .. } if y < 42 => {
+                    if x < 215 { mine = !mine } else if x < 425 { tag = (tag + 1) % (tags.len() + 1) } else { sort = (sort + 1) % SORTS.len() }
+                    sel = 0;
+                }
+                Event::MouseButtonDown { x, y, .. } if y >= 78 => {
+                    let i = sel / ROWS * ROWS + ((y - 78) / 35) as usize;
+                    if i >= view.len() { continue }
+                    if x < 90 { sel = i; cycle(&list[view[i]].0, 1); disk.clear() } else if i == sel { go = true } else { sel = i }
+                }
+                _ => {}
+            }
+        }
+        sel = (sel as i64 + step).clamp(0, view.len().saturating_sub(1) as i64) as usize;
+        if go && sel < view.len() {
+            let (id, _, pkg, sha) = &list[view[sel]];
+            let fw = format!("firmware/{id}.fwsc");
+            if !Path::new(&fw).exists() {
+                draw("Downloading...", &names, sel);
+                let part = format!("{fw}.part");
+                let url = if pkg.starts_with("https://") { pkg.clone() } else { format!("{HUB}{}", pkg.trim_start_matches('/')) };
+                let good = curl(&url, &part) && Command::new("sha256sum").arg(&part).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with(sha.as_str()));
+                if !good || fs::rename(&part, &fw).is_err() {
+                    let _ = fs::remove_file(&part);
+                    status = "Download failed or checksum mismatch".into();
+                    continue;
+                }
+            }
+            if !Path::new(&format!("firmware/{id}.speed")).exists() {
+                draw("Testing speed (first run only)...", &names, sel);
+                let _ = fs::write(format!("firmware/{id}.speed"), tune(&fw).to_string());
+            }
+            return fs::write("selected", fw).map_err(|e| e.to_string());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+EOF
+
+# ---- 6. Compile for ARM64 (Debian 11: needs glibc 2.31 or newer on device) --
+cat > container.sh <<'BOX'
+set -eu
+printf "deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian bullseye-updates main\ndeb http://archive.debian.org/debian-security bullseye-security main\n" > /etc/apt/sources.list
+echo "Acquire::Check-Valid-Until false; Acquire::Retries 5;" > /etc/apt/apt.conf.d/99archive
+apt-get update -qq
+apt-get install -y -qq pkg-config libasound2-dev libsdl2-dev libsdl2-ttf-dev fonts-dejavu-core >/dev/null
+rustup component add llvm-tools-preview
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+# cortex-a53 runs on every 64-bit handheld; A55-only code would crash on A53 devices
+CPU="-C target-cpu=cortex-a53"
+cd /w/fm1-emu
+build() { RUSTFLAGS="$CPU $1" cargo build --release -p fm1-live --target-dir /w/fm1-emu/target-arm64; }
+# Training build only: empty stand-ins for SDL calls newer than Debian 11
+for f in UnionFRect IntersectFRect IntersectFRectAndLine HasIntersectionF FlashWindow SetWindowKeyboardGrab GetWindowKeyboardGrab SetWindowMouseGrab GetWindowMouseGrab GetWindowMouseRect SetWindowAlwaysOnTop GetWindowICCProfile SetPrimarySelectionText HasPrimarySelectionText GetPrimarySelectionText GameControllerHasRumble GameControllerHasRumbleTriggers GameControllerSendEffect JoystickHasRumble JoystickHasRumbleTriggers JoystickSendEffect GetTicks64 GetAudioDeviceSpec; do echo "void SDL_$f(void) {}"; done > /tmp/stubs.c
+cc -c /tmp/stubs.c -o /tmp/stubs.o
+rm -rf pgo-data
+echo "PGO 1/3: instrumented build"; build "-Cprofile-generate=/w/fm1-emu/pgo-data -Clink-arg=/tmp/stubs.o"
+echo "PGO 2/3: training (slow under emulation)"
+for fw in train/*.fwsc; do for mhz in 70 240; do target-arm64/release/fm1-live --fwsc "$fw" --mhz $mhz --bench 3000 || echo "training failed: $fw"; done; done
+"$(rustc --print sysroot)"/lib/rustlib/aarch64-unknown-linux-gnu/bin/llvm-profdata merge -o pgo-data/merged.profdata pgo-data/*.profraw
+echo "PGO 3/3: optimized build"; build "-Cprofile-use=/w/fm1-emu/pgo-data/merged.profdata"
+cd /w/fm1-menu
+RUSTFLAGS="$CPU" cargo build --release
+# Files to ship: the font, and SDL_ttf with its dependencies (not on every firmware)
+rm -rf /w/bundle; mkdir -p /w/bundle/libs.aarch64
+cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /w/bundle/font.ttf
+for l in libSDL2_ttf-2.0.so.0 libfreetype.so.6 libpng16.so.16 libbrotlidec.so.1 libbrotlicommon.so.1; do
+  cp -L /usr/lib/aarch64-linux-gnu/$l /w/bundle/libs.aarch64/
+done
+BOX
+podman run --rm --platform linux/arm64 -v "$PWD:/w:Z" docker.io/library/rust:1-bullseye bash /w/container.sh
+
+# ---- 7. Package -------------------------------------------------------------
+rm -rf pkg fm1emu_portmaster.zip; mkdir -p pkg/fm1emu/firmware
+cp -r bundle/. fm1-emu/target-arm64/release/fm1-live fm1-menu/target/release/fm1-menu fm1-emu/LICENSE pkg/fm1emu/
+for f in fm1-view.png gameinfo.xml; do if [ -f "$f" ]; then cp "$f" pkg/fm1emu/; fi; done
+
+cat > pkg/fm1emu/port.json <<'JSON'
+{"version": 2, "name": "fm1emu.zip", "items": ["FM1Emulator.sh", "fm1emu"], "items_opt": [],
+ "attr": {"title": "FM1 Emulator", "porter": ["echoe"], "desc": "M-VAVE FM-1 emulator with a Firmware Hub menu.",
+          "inst": "Download firmware in the menu, or copy .fwsc files into fm1emu/firmware.",
+          "genres": ["other"], "rtr": true, "runtime": [], "reqs": [], "arch": ["aarch64"]}}
+JSON
+
+cat > pkg/FM1Emulator.sh <<'RUN'
+#!/bin/bash
+XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+if [ -d /opt/system/Tools/PortMaster/ ]; then controlfolder=/opt/system/Tools/PortMaster
+elif [ -d /opt/tools/PortMaster/ ]; then controlfolder=/opt/tools/PortMaster
+elif [ -d "$XDG_DATA_HOME/PortMaster/" ]; then controlfolder=$XDG_DATA_HOME/PortMaster
+else controlfolder=/roms/ports/PortMaster; fi
+DIR="$(cd "$(dirname "$0")" && pwd)/fm1emu"
+if [ -f "$controlfolder/control.txt" ]; then
+  source "$controlfolder/control.txt"
+  [ -f "$controlfolder/mod_${CFW_NAME}.txt" ] && source "$controlfolder/mod_${CFW_NAME}.txt"
+  get_controls
+fi
+cd "$DIR" || exit 1
+exec > log.txt 2>&1
+export SDL_GAMECONTROLLERCONFIG="${sdl_controllerconfig:-}"
+export LD_LIBRARY_PATH="$DIR/libs.aarch64:${LD_LIBRARY_PATH:-}"
+# Device settings. Screen 1 is the second screen; single-screen devices use screen 0.
+export FM1_DISPLAY=1
+export FM1_SWAP_AB=0   # set to 0 if A and B are the wrong way round
+[ -f settings.txt ] && source settings.txt
+chmod +x fm1-live fm1-menu
+type pm_platform_helper >/dev/null 2>&1 && pm_platform_helper "$DIR/fm1-live"
+
+SPEEDS=(50 60 70 85 100 140 240)
+while true; do
+  ./fm1-menu
+  [ -f selected ] || break
+  FW=$(cat selected)
+  SAVE="${FW%.fwsc}.speed"
+  i=$(cat "$SAVE" 2>/dev/null || echo 1)
+  while true; do
+    rm -f speed.step
+    echo "emulated clock: ${SPEEDS[$i]} MHz"
+    ./fm1-live --fwsc "$FW" --flash "${FW%.fwsc}.flash" --mhz "${SPEEDS[$i]}"
+    [ -f speed.step ] || break
+    i=$(( i + $(cat speed.step) ))
+    (( i < 0 )) && i=0
+    (( i >= ${#SPEEDS[@]} )) && i=$(( ${#SPEEDS[@]} - 1 ))
+    echo "$i" > "$SAVE"
+  done
+done
+type pm_finish >/dev/null 2>&1 && pm_finish
+RUN
+chmod +x pkg/FM1Emulator.sh
+(cd pkg && zip -qr ../fm1emu_portmaster.zip .)
+echo "Done: fm1emu_portmaster.zip (unzip into your ports folder)"

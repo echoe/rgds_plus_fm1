@@ -18,33 +18,37 @@ This is basically only useful to try and speed up additional parts of the emulat
 
 -It automatically picks the first firmware alphabetically in your firmware folder and profiles that.
 
-## Notes on running:
+## Script commands to fix issues
 
-First load takes a while as it downloads the firmwarehub listing. Loads after this should load from cache.
-
-### Screens
-
-If it's on the wrong screen, either add or remove the line 
+If it's on the wrong screen, swap
 
 export FM1_DISPLAY=1
 
-from the script.
+to 0. If the buttons are reversed for your device you can swap them with this line:
 
-### Menu
+export FM1_SWAP_AB=1
+
+You can also put this into a settings.txt within the /fm1emu/ folder. ... I think.
+
+## Notes on running:
+
+First load takes a while as it downloads the firmwarehub listing. Loads after this should load from cache and load faster, but it still does take a second to load up.
+
+You can see an example screenshot of the menu in menu_view.png in this repository.
+
+### Navigating the Menu
 
 -L1/R1 scroll by large amounts in the menu - you don't need to press down one million times.
 
 -Pressing select lets you see your downloaded firmware. If you have a .fwsc you want to run put it in the /firmware/ folder and press select, you can run it from there.
 
--I've found that setting MHZ to 100 is a pretty decent guess for most firmware.
+-I've found that setting MHZ to 100 is a pretty decent guess for most firmware. Set the MHZ by pressing the dpad left or right. By default the program does a little check and runs it at whatever MHZ 'seems' right from the first second or two of running the firmware.
 
 -Picking a firmware downloads and starts it.
 
 ### Using the virtual FM1
 
-Touch controls are what I use. Press Select + Start at the same time to return to the menu.
-
-There are also gamepad controls now. They're a bit weird, basically just emulating a mouse, but technically should work:
+Use the touchscreen! Otherwise, there are gamepad controls using a pointer:
 
 D-pad or left stick: Move the pointer, faster the longer you hold
 
@@ -56,7 +60,9 @@ Y:	PLAY
 
 Select + L1 / R1:	Slower or faster clock (restarts the firmware)
 
-### What firmware runs well on this weak chip with the speedups? A non-exhaustive list
+Select + Start: Go back to the menu
+
+### What firmware runs well on this weak chip with the speedups? A non-exhaustive list:
 
 - AFFINE
 - AMB-1
