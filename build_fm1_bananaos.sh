@@ -218,7 +218,7 @@ use std::{fs, path::Path, process::Command, time::Duration};
 const HUB: &str = "https://thefirmwarehub.com/";
 const ROWS: usize = 11;
 const SORTS: [&str; 4] = ["Name", "Name Z-A", "Newest", "Author"];
-const MHZ: [&str; 7] = ["50", "60", "70", "85", "100", "110", "120", "130", "140", "240"];
+const MHZ: [&str; 10] = ["50", "60", "70", "85", "100", "110", "120", "130", "140", "240"];
 fn speed(id: &str) -> Option<usize> {
     fs::read_to_string(format!("firmware/{id}.speed")).ok()?.trim().parse().ok().filter(|i| *i < MHZ.len())
 }
