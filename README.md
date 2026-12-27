@@ -60,7 +60,9 @@ Select + L1 / R1:	Slower or faster clock (restarts the firmware)
 - AMB-1
 - ambpond
 - Amenity
+- Autojam FM-1
 - Aurora
+- Chiptrack (but I don't know how to use this, YMMV)
 - Gio
 - Orbita
 - Pocket
@@ -72,12 +74,19 @@ Select + L1 / R1:	Slower or faster clock (restarts the firmware)
 
 #### Firmware that doesn't 100% run but it works for me, your mileage may vary 
 
+- Abyss
+- Aisling
+- Alter
+- Amperbeats
 - Estela
 - HYP-1
 - Sill
 
 #### Firmware that partially run (with stutters, but it can be doable depending on what exactly you want from it/if you can somehow turn off some of the usage)
 
+- Aftab (the sun)
+- Andromeda
+- Argo
 - Makohai
 - Nachtfahrt
 - PaperLagoon
@@ -85,9 +94,12 @@ Select + L1 / R1:	Slower or faster clock (restarts the firmware)
 
 #### Firmware that don't really run (with big stutters)
 
-- FM1-Dark
+- Aether-FM1
+- After Images
+- Amass-20
 - DUB-1
 - DARK-1
+- FM1-Dark
 - Mutable Dreams
 - Perf-1
 - Shrub
