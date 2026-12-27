@@ -36,7 +36,7 @@ keys!(A=A,D=D,E=E,F=F,G=G,H=H,J=J,K=K,L=L,O=O,P=P,S=S,T=T,U=U,W=W,X=X,Y=Y,Z=Z,
 pub struct Window {
     tex: Option<(Texture, usize, usize)>, canvas: WindowCanvas, pump: sdl2::EventPump, _pad: Vec<GameController>,
     size: (usize, usize), open: bool, down: Vec<Key>, pressed: Vec<(Key, bool)>,
-    mouse: (f32, f32), buttons: [bool; 2], wheel: f32, frame: Duration, last: Instant,
+    mouse: (f32, f32), buttons: [bool; 2], wheel: f32, frame: Duration, last: Instant, cursor: bool, held: f32,
 }
 impl Window {
     pub fn new(title: &str, w: usize, h: usize, _o: WindowOptions) -> Result<Self, String> {
@@ -50,7 +50,7 @@ impl Window {
         let gc = sdl.game_controller()?;
         let pad = (0..gc.num_joysticks()?).filter_map(|i| gc.open(i).ok()).collect();
         Ok(Window { tex: None, canvas, pump: sdl.event_pump()?, _pad: pad, size: (w, h), open: true, down: vec![], pressed: vec![],
-            mouse: (0.0, 0.0), buttons: [false; 2], wheel: 0.0, frame: Duration::from_millis(33), last: Instant::now() })
+            mouse: (0.0, 0.0), buttons: [false; 2], wheel: 0.0, frame: Duration::from_millis(33), last: Instant::now(), cursor: false, held: 0.0 })
     }
     pub fn update_with_buffer(&mut self, buf: &[u32], w: usize, h: usize) -> Result<(), String> {
         if self.tex.as_ref().map_or(true, |t| (t.1, t.2) != (w, h)) {
@@ -61,8 +61,17 @@ impl Window {
         let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, w * h * 4) };
         let t = &mut self.tex.as_mut().unwrap().0;
         t.update(None, bytes, w * 4).map_err(|e| e.to_string())?;
+        self.canvas.set_draw_color(sdl2::pixels::Color::RGB(0, 0, 0));
         self.canvas.clear();
         self.canvas.copy(t, None, None)?;
+        if self.cursor {
+            // Gamepad pointer: a ring-like square, dark outline around yellow
+            let (x, y, r) = (self.mouse.0 as i32, self.mouse.1 as i32, (w as i32 / 80).max(6));
+            for (d, col) in [(0, (0, 0, 0)), (1, (255, 220, 0)), (2, (255, 220, 0)), (3, (0, 0, 0))] {
+                self.canvas.set_draw_color(sdl2::pixels::Color::RGB(col.0, col.1, col.2));
+                self.canvas.draw_rect(sdl2::rect::Rect::new(x - r + d, y - r + d, (2 * (r - d)) as u32, (2 * (r - d)) as u32))?;
+            }
+        }
         self.canvas.present();
         std::thread::sleep(self.frame.saturating_sub(self.last.elapsed()));
         self.last = Instant::now();
@@ -93,13 +102,41 @@ impl Window {
                     if self._pad.iter().any(|p| p.button(Button::Back)) {
                         let _ = std::fs::write("speed.step", if b == Button::RightShoulder { "1" } else { "-1" });
                         self.open = false;
+                    } else {
+                        // Without Select: turn the knob under the pointer
+                        self.wheel += if b == Button::RightShoulder { 1.0 } else { -1.0 };
                     }
                 }
+                Event::ControllerButtonDown { button: Button::Y, .. } => self.pressed.push((Key::Space, false)),
                 _ => {}
             }
         }
         let m = self.pump.mouse_state();
-        self.buttons = [m.left(), m.right()];
+        // D-pad or left stick moves the pointer, speeding up while held; A (reported as B) clicks
+        use sdl2::controller::Axis;
+        let (mut dx, mut dy, mut click, mut play) = (0.0f32, 0.0f32, false, false);
+        for p in &self._pad {
+            let on = |b| p.button(b) as i32 as f32;
+            let stick = |a| { let v = p.axis(a) as f32 / 32767.0; if v.abs() > 0.25 { v } else { 0.0 } };
+            dx += on(Button::DPadRight) - on(Button::DPadLeft) + stick(Axis::LeftX);
+            dy += on(Button::DPadDown) - on(Button::DPadUp) + stick(Axis::LeftY);
+            click |= p.button(Button::B);
+            play |= p.button(Button::Y);
+        }
+        // Y holds PLAY (the emulator's Space key) for as long as it is down
+        if play && !self.down.contains(&Key::Space) { self.down.push(Key::Space); self.cursor = true; }
+        if !play && self.pressed.iter().all(|k| k.0 != Key::Space) && !self.pump.keyboard_state().is_scancode_pressed(S::Space) {
+            self.down.retain(|k| *k != Key::Space);
+        }
+        self.held = if dx == 0.0 && dy == 0.0 { 0.0 } else { (self.held + 1.0).min(20.0) };
+        if self.held > 0.0 || click {
+            self.cursor = true;
+            let (w, h) = self.tex.as_ref().map_or(self.size, |t| (t.1, t.2));
+            let step = (2.0 + self.held * 0.6) * w as f32 / 640.0;
+            self.mouse.0 = (self.mouse.0 + dx.clamp(-1.0, 1.0) * step).clamp(0.0, w as f32 - 1.0);
+            self.mouse.1 = (self.mouse.1 + dy.clamp(-1.0, 1.0) * step).clamp(0.0, h as f32 - 1.0);
+        }
+        self.buttons = [m.left() || click, m.right()];
     }
     pub fn is_open(&self) -> bool { self.open }
     pub fn get_size(&self) -> (usize, usize) { self.size }
@@ -148,8 +185,8 @@ open(p,'w').write(s)
 PATCH
 )
 
-# Longer turns between the two emulated cores (upstream: 1024). Build with SLICE=1024 to undo.
-sed -i "s/^pub const SLICE: u32 = [0-9]*;/pub const SLICE: u32 = ${SLICE:-4096};/" fm1-emu/crates/fm1-soc/src/machine.rs
+# Turn length between the two emulated cores. Keep 1024: longer turns changed how Dark-1 behaved.
+sed -i "s/^pub const SLICE: u32 = [0-9]*;/pub const SLICE: u32 = ${SLICE:-1024};/" fm1-emu/crates/fm1-soc/src/machine.rs
 
 podman run --rm --platform linux/arm64 -v "$PWD/fm1-emu:/src:Z" -w /src docker.io/library/rust:1-bullseye bash -ec '
   printf "deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian bullseye-updates main\ndeb http://archive.debian.org/debian-security bullseye-security main\n" > /etc/apt/sources.list
