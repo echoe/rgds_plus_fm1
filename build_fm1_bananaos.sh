@@ -209,7 +209,7 @@ podman run --rm --platform linux/arm64 -v "$PWD/fm1-emu:/src:Z" -w /src docker.i
 rm -rf pkg; mkdir -p pkg/fm1emu/firmware
 cp fm1-emu/target-arm64/release/fm1-live pkg/fm1emu/
 cp fm1-emu/LICENSE pkg/fm1emu/
-cat > "pkg/FM1 Emulator.sh" <<'RUN'
+cat > "pkg/FM1Emulator.sh" <<'RUN'
 #!/bin/bash
 DIR="$(cd "$(dirname "$0")" && pwd)/fm1emu"
 export FM1_DISPLAY=1
@@ -232,7 +232,7 @@ while true; do
   echo "$i" > "$SAVE"
 done
 RUN
-chmod +x "pkg/FM1 Emulator.sh"
+chmod +x "pkg/FM1Emulator.sh"
 (cd pkg && zip -qr ../fm1emu_bananaos.zip .)
 echo "Done: fm1emu_bananaos.zip (unzip into your ports folder)"
 echo "now we are building the fm1 firmware hub menu"
@@ -439,7 +439,7 @@ cp fm1-menu/target/release/fm1-menu fm1-menu/font.ttf pkg/fm1emu/
 
 # Launcher: menu, then emulator; quitting the emulator returns to the menu
 python3 - <<'PY'
-p = "pkg/FM1 Emulator.sh"
+p = "pkg/FM1Emulator.sh"
 s = open(p).read()
 if "fm1-menu" not in s:
     start = s.index('FW=$(ls')
@@ -454,8 +454,8 @@ FW=$(cat selected)
     open(p, "w").write(s)
 PY
 # --- add metadata ---
-for f in screenshot.png screenshot.jpg cover.png cover.jpg port.json gameinfo.xml README.md; do
-  [ -f "$f" ] && cp -f "$f" pkg/fm1-emu
+for f in fm1-view.png gameinfo.xml; do
+  [ -f "$f" ] && cp -f "$f" pkg/fm1emu/
 done
 (cd pkg && zip -qr ../fm1emu_bananaos.zip .)
 echo "Done: fm1emu_bananaos.zip"
