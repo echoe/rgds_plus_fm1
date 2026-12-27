@@ -55,37 +55,40 @@ Y:	PLAY
 Select + L1 / R1:	Slower or faster clock (restarts the firmware)
 
 ### What firmware runs well on this weak chip with the speedups? A non-exhaustive list
-AFFINE
-AMB-1
-ambpond
-Amenity
-Aurora
-Gio
-Orbita
-Pocket
-Samsara
-VNL-1
-Wirfahrn
-Zen-1
-Zenith
 
-#### Firmware that doesn't 100% run but it works for me, your mileage may vary
-Estela
-HYP-1
-Sill
+- AFFINE
+- AMB-1
+- ambpond
+- Amenity
+- Aurora
+- Gio
+- Orbita
+- Pocket
+- Samsara
+- VNL-1
+- Wirfahrn
+- Zen-1
+- Zenith
 
+#### Firmware that doesn't 100% run but it works for me, your mileage may vary 
+
+- Estela
+- HYP-1
+- Sill
 
 #### Firmware that partially run (with stutters, but it can be doable depending on what exactly you want from it/if you can somehow turn off some of the usage)
-Makohai
-Nachtfahrt
-PaperLagoon
-Somewhere Else
+
+- Makohai
+- Nachtfahrt
+- PaperLagoon
+- Somewhere Else
 
 #### Firmware that don't really run (with big stutters)
-FM1-Dark
-DUB-1
-DARK-1
-Mutable Dreams
-Perf-1
-Shrub [I also don't really get how to install the presets on this setup. So it goes)
-Tessera (this one's sad)
+
+- FM1-Dark
+- DUB-1
+- DARK-1
+- Mutable Dreams
+- Perf-1
+- Shrub
+- Tessera
