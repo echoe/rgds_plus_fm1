@@ -114,8 +114,9 @@ This is basically only useful to try and speed up additional parts of the emulat
 - Tessera
 
 ## Changelog
-0.0.1 - first build, proving it actually does work
-0.0.2 - attempt to use second core differently in emulation. this failed and was reverted
-0.1.0 - gamepad controls
-0.1.1 - loading speed fix for menu
-0.1.2 - actual loading screen fix and also dual screen looks much more native
+- 0.2.0 - actual loading screen fix and also dual screen looks much more native
+- 0.1.2 - more explicit portmaster support, photo in menu
+- 0.1.1 - loading speed fix for menu
+- 0.1.0 - gamepad controls
+- 0.0.2 - attempt to use second core differently in emulation. this failed and was reverted
+- 0.0.1 - first build, proving it actually does work
