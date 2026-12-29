@@ -50,6 +50,8 @@ keys!(A=A,D=D,E=E,F=F,G=G,H=H,J=J,K=K,L=L,O=O,P=P,S=S,T=T,U=U,W=W,X=X,Y=Y,Z=Z,
 
 pub struct Window {
     tex: Option<(Texture, usize, usize)>, canvas: WindowCanvas, pump: sdl2::EventPump, _pad: Vec<GameController>,
+    _sdl: sdl2::Sdl, _video: sdl2::VideoSubsystem, _gc: sdl2::GameControllerSubsystem,
+    panels: bool, vwin: (u32, u32),
     size: (usize, usize), open: bool, down: Vec<Key>, pressed: Vec<(Key, bool)>,
     mouse: (f32, f32), buttons: [bool; 2], wheel: f32, frame: Duration, last: Instant, cursor: bool, held: f32,
 }
@@ -57,19 +59,29 @@ impl Window {
     pub fn new(title: &str, w: usize, h: usize, _o: WindowOptions) -> Result<Self, String> {
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
-        let screen: i32 = std::env::var("FM1_DISPLAY").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let b = video.display_bounds(screen.min(video.num_video_displays()? - 1))?;
-        let win = video.window(title, b.width(), b.height()).position(b.x(), b.y()).fullscreen_desktop().build().map_err(|e| e.to_string())?;
-        eprintln!("SDL video: {}, screens: {}", video.current_video_driver(), video.num_video_displays()?);
-        let canvas = win.into_canvas().build().map_err(|e| e.to_string())?;
+        // BananaOS panels mode (launcher set SDL_BANANA_PANELS + evdev):
+        // ONE native window over both panels, exactly as FFMM --native does.
+        let panels = std::env::var_os("SDL_BANANA_PANELS").is_some_and(|v| !v.is_empty());
+        eprintln!("SDL video: {}, screens: {}, panels: {}", video.current_video_driver(), video.num_video_displays()?, panels);
         let gc = sdl.game_controller()?;
         let pad = (0..gc.num_joysticks()?).filter_map(|i| gc.open(i).ok()).collect();
-        Ok(Window { tex: None, canvas, pump: sdl.event_pump()?, _pad: pad, size: (w, h), open: true, down: vec![], pressed: vec![],
+        let (canvas, vwin) = if panels {
+            let b = video.display_bounds(0)?;
+            let win = video.window(title, b.width(), b.height()).build().map_err(|e| e.to_string())?;
+            (win.into_canvas().software().build().map_err(|e| e.to_string())?, (b.width(), b.height()))
+        } else {
+            let screen: i32 = std::env::var("FM1_DISPLAY").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let b = video.display_bounds(screen.min(video.num_video_displays()? - 1))?;
+            let win = video.window(title, b.width(), b.height()).position(b.x(), b.y()).fullscreen_desktop().build().map_err(|e| e.to_string())?;
+            (win.into_canvas().build().map_err(|e| e.to_string())?, (b.width(), b.height()))
+        };
+        Ok(Window { tex: None, canvas, pump: sdl.event_pump()?, _pad: pad, _sdl: sdl, _video: video, _gc: gc, panels, vwin, size: (w, h), open: true, down: vec![], pressed: vec![],
             mouse: (0.0, 0.0), buttons: [false; 2], wheel: 0.0, frame: Duration::from_millis(33), last: Instant::now(), cursor: false, held: 0.0 })
     }
     pub fn update_with_buffer(&mut self, buf: &[u32], w: usize, h: usize) -> Result<(), String> {
         if self.tex.as_ref().map_or(true, |t| (t.1, t.2) != (w, h)) {
-            self.canvas.set_logical_size(w as u32, h as u32).map_err(|e| e.to_string())?;
+            let lw = if self.panels { w * 2 } else { w };
+            self.canvas.set_logical_size(lw as u32, h as u32).map_err(|e| e.to_string())?;
             let t = self.canvas.texture_creator().create_texture_streaming(P::RGB888, w as u32, h as u32).map_err(|e| e.to_string())?;
             self.tex = Some((t, w, h));
         }
@@ -78,13 +90,21 @@ impl Window {
         t.update(None, bytes, w * 4).map_err(|e| e.to_string())?;
         self.canvas.set_draw_color(sdl2::pixels::Color::RGB(0, 0, 0));
         self.canvas.clear();
-        self.canvas.copy(t, None, None)?;
+        if self.panels {
+            self.canvas.copy(t, None, sdl2::rect::Rect::new(0, 0, w as u32, h as u32))?;
+            self.canvas.copy(t, None, sdl2::rect::Rect::new(w as i32, 0, w as u32, h as u32))?;
+        } else {
+            self.canvas.copy(t, None, None)?;
+        }
         if self.cursor {
             // Gamepad pointer: a ring-like square, dark outline around yellow
             let (x, y, r) = (self.mouse.0 as i32, self.mouse.1 as i32, (w as i32 / 80).max(6));
-            for (d, col) in [(0, (0, 0, 0)), (1, (255, 220, 0)), (2, (255, 220, 0)), (3, (0, 0, 0))] {
-                self.canvas.set_draw_color(sdl2::pixels::Color::RGB(col.0, col.1, col.2));
-                self.canvas.draw_rect(sdl2::rect::Rect::new(x - r + d, y - r + d, (2 * (r - d)) as u32, (2 * (r - d)) as u32))?;
+            let offs: &[i32] = if self.panels { &[0, w as i32] } else { &[0] };
+            for off in offs {
+                for (d, col) in [(0, (0, 0, 0)), (1, (255, 220, 0)), (2, (255, 220, 0)), (3, (0, 0, 0))] {
+                    self.canvas.set_draw_color(sdl2::pixels::Color::RGB(col.0, col.1, col.2));
+                    self.canvas.draw_rect(sdl2::rect::Rect::new(x + *off - r + d, y - r + d, (2 * (r - d)) as u32, (2 * (r - d)) as u32))?;
+                }
             }
         }
         self.canvas.present();
@@ -97,6 +117,14 @@ impl Window {
         self.pressed.clear();
         self.wheel = 0.0;
         let key = |s: S| KEYS.iter().find(|k| k.1 == s).map(|k| k.0);
+        let (panels, vwin, frame) = (self.panels, self.vwin, self.tex.as_ref().map_or(self.size, |t| (t.1, t.2)));
+        let to_frame = move |x: i32, y: i32| -> (f32, f32) {
+            if panels && vwin.0 > 0 && frame.0 > 0 {
+                let lx = x as f32 * (2 * frame.0) as f32 / vwin.0 as f32;
+                let ly = y as f32 * frame.1 as f32 / vwin.1.max(1) as f32;
+                (lx % frame.0 as f32, ly)
+            } else { (x as f32, y as f32) }
+        };
         for e in self.pump.poll_iter() {
             match e {
                 Event::Quit { .. } => self.open = false,
@@ -105,9 +133,9 @@ impl Window {
                     self.pressed.push((k, repeat));
                 },
                 Event::KeyUp { scancode: Some(s), .. } => if let Some(k) = key(s) { self.down.retain(|d| *d != k); },
-                Event::MouseMotion { x, y, .. } => self.mouse = (x as f32, y as f32),
+                Event::MouseMotion { x, y, .. } => self.mouse = to_frame(x, y),
                 Event::MouseButtonDown { x, y, .. } | Event::MouseButtonUp { x, y, .. } => {
-                    self.mouse = (x as f32, y as f32);
+                    self.mouse = to_frame(x, y);
                 }
                 Event::MouseWheel { y, .. } => self.wheel += y as f32,
                 Event::ControllerButtonDown { button: Button::Start, .. } => {
@@ -238,11 +266,21 @@ fn main() -> Result<(), String> {
     let _ = fs::remove_file("selected");
     let sdl = sdl2::init()?;
     let video = sdl.video()?;
-    let d = std::env::var("FM1_DISPLAY").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let b = video.display_bounds(d.min(video.num_video_displays()? - 1))?;
-    let win = video.window("FM1", 640, 480).position(b.x(), b.y()).fullscreen_desktop().build().map_err(|e| e.to_string())?;
-    let mut c = win.into_canvas().build().map_err(|e| e.to_string())?;
-    c.set_logical_size(640, 480).map_err(|e| e.to_string())?;
+    let panels = std::env::var_os("SDL_BANANA_PANELS").is_some_and(|v| !v.is_empty());
+    let (mut c, vwin) = if panels {
+        let b = video.display_bounds(0)?;
+        let win = video.window("FM1", b.width(), b.height()).build().map_err(|e| e.to_string())?;
+        let mut c = win.into_canvas().software().build().map_err(|e| e.to_string())?;
+        c.set_logical_size(1280, 480).map_err(|e| e.to_string())?;
+        (c, (b.width(), b.height()))
+    } else {
+        let d = std::env::var("FM1_DISPLAY").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let b = video.display_bounds(d.min(video.num_video_displays()? - 1))?;
+        let win = video.window("FM1", 640, 480).position(b.x(), b.y()).fullscreen_desktop().build().map_err(|e| e.to_string())?;
+        let mut c = win.into_canvas().build().map_err(|e| e.to_string())?;
+        c.set_logical_size(640, 480).map_err(|e| e.to_string())?;
+        (c, (b.width(), b.height()))
+    };
     let tc = c.texture_creator();
     let ttf = sdl2::ttf::init().map_err(|e| e.to_string())?;
     let font = ttf.load_font("font.ttf", 22)?;
@@ -254,20 +292,24 @@ fn main() -> Result<(), String> {
     let mut draw = |status: &str, names: &[String], sel: usize| {
         c.set_draw_color(Color::RGB(16, 18, 24));
         c.clear();
-        let mut text = |s: &str, x: i32, y: i32, col: Color| {
-            if let Ok(t) = font.render(if s.is_empty() { " " } else { s }).blended(col).map_err(|e| e.to_string()).and_then(|f| tc.create_texture_from_surface(f).map_err(|e| e.to_string())) {
-                let q = t.query();
-                let _ = c.copy(&t, None, Rect::new(x, y, q.width.min((628 - x) as u32), q.height));
+        let offs: &[i32] = if panels { &[0, 640] } else { &[0] };
+        for off in offs {
+            let off = *off;
+            let mut text = |s: &str, x: i32, y: i32, col: Color| {
+                if let Ok(t) = font.render(if s.is_empty() { " " } else { s }).blended(col).map_err(|e| e.to_string()).and_then(|f| tc.create_texture_from_surface(f).map_err(|e| e.to_string())) {
+                    let q = t.query();
+                    let _ = c.copy(&t, None, Rect::new(x + off, y, q.width.min((628 - x) as u32), q.height));
+                }
+            };
+            for (line, l) in status.split('\n').enumerate() {
+                for (col, part) in l.split('\t').enumerate() {
+                    text(part, 12 + col as i32 * 210, 8 + line as i32 * 34, Color::RGB(255, 190, 60));
+                }
             }
-        };
-        for (line, l) in status.split('\n').enumerate() {
-            for (col, part) in l.split('\t').enumerate() {
-                text(part, 12 + col as i32 * 210, 8 + line as i32 * 34, Color::RGB(255, 190, 60));
+            let top = sel / ROWS * ROWS;
+            for (row, n) in names.iter().skip(top).take(ROWS).enumerate() {
+                text(n, 12, 78 + row as i32 * 35, if top + row == sel { Color::RGB(90, 230, 140) } else { Color::RGB(220, 220, 220) });
             }
-        }
-        let top = sel / ROWS * ROWS;
-        for (row, n) in names.iter().skip(top).take(ROWS).enumerate() {
-            text(n, 12, 78 + row as i32 * 35, if top + row == sel { Color::RGB(90, 230, 140) } else { Color::RGB(220, 220, 220) });
         }
         c.present();
     };
@@ -348,14 +390,19 @@ fn main() -> Result<(), String> {
                     b if b == ok => go = true, _ => {}
                 },
                 // Touch: first tap selects, second tap runs
-                Event::MouseButtonDown { x, y, .. } if y < 42 => {
-                    if x < 215 { mine = !mine } else if x < 425 { tag = (tag + 1) % (tags.len() + 1) } else { sort = (sort + 1) % SORTS.len() }
-                    sel = 0;
-                }
-                Event::MouseButtonDown { x, y, .. } if y >= 78 => {
-                    let i = sel / ROWS * ROWS + ((y - 78) / 35) as usize;
-                    if i >= view.len() { continue }
-                    if x < 90 { sel = i; cycle(&list[view[i]].0, 1); disk.clear() } else if i == sel { go = true } else { sel = i }
+                Event::MouseButtonDown { x, y, .. } => {
+                    let (x, y) = if panels {
+                        (((x as f32 * 1280.0 / vwin.0.max(1) as f32) as i32) % 640,
+                         (y as f32 * 480.0 / vwin.1.max(1) as f32) as i32)
+                    } else { (x, y) };
+                    if y < 42 {
+                        if x < 215 { mine = !mine } else if x < 425 { tag = (tag + 1) % (tags.len() + 1) } else { sort = (sort + 1) % SORTS.len() }
+                        sel = 0;
+                    } else if y >= 78 {
+                        let i = sel / ROWS * ROWS + ((y - 78) / 35) as usize;
+                        if i >= view.len() { continue }
+                        if x < 90 { sel = i; cycle(&list[view[i]].0, 1); disk.clear() } else if i == sel { go = true } else { sel = i }
+                    }
                 }
                 _ => {}
             }
@@ -448,12 +495,32 @@ cd "$DIR" || exit 1
 exec > log.txt 2>&1
 export SDL_GAMECONTROLLERCONFIG="${sdl_controllerconfig:-}"
 export LD_LIBRARY_PATH="$DIR/libs.aarch64:${LD_LIBRARY_PATH:-}"
-# Device settings. Screen 1 is the second screen; single-screen devices use screen 0.
-export FM1_DISPLAY=1
-export FM1_SWAP_AB=0   # set to 0 if A and B are the wrong way round
+# Device settings. settings.txt may override any of these.
 [ -f settings.txt ] && source settings.txt
+export FM1_SWAP_AB="${FM1_SWAP_AB:-0}"    # set to 0 if A and B are the wrong way round
+export FM1_DISPLAY="${FM1_DISPLAY:-1}"    # non-BananaOS single screen only; ignored on BananaOS panels
+
+# --- which system is this? (same test as FFMM.sh) -----
+BANANA=0
+if [ -f /usr/libexec/banana/one-panel ] || grep -qis banana /etc/os-release 2>/dev/null; then BANANA=1; fi
+if [ "$BANANA" = 1 ]; then
+  # CRITICAL, as in FFMM.sh: evdev, not dummy and not unset. evdev reuses the
+  # dummy framebuffer that honours SDL_BANANA_PANELS; unset -> kmsdrm ignores it.
+  export SDL_VIDEODRIVER=evdev
+  export SDL_BANANA_PANELS="${FM1_PANELS:-side}"
+  export SDL_RENDER_DRIVER=software
+else
+  unset SDL_BANANA_PANELS
+fi
+echo "video: banana=$BANANA FM1_DISPLAY=$FM1_DISPLAY SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-unset} SDL_BANANA_PANELS=${SDL_BANANA_PANELS:-} SDL_RENDER_DRIVER=${SDL_RENDER_DRIVER:-}"
+
+# --- panels on BananaOS (FFMM dual-screen path, verbatim in effect) -----
+if [ "$BANANA" = 1 ] && [ -f /usr/libexec/banana/one-panel ]; then
+  . /usr/libexec/banana/one-panel
+  one_panel_dark top   # locate the bottom backlight...
+  one_panel_restore    # ...and immediately turn it back on (no trap!)
+fi
 chmod +x fm1-live fm1-menu
-type pm_platform_helper >/dev/null 2>&1 && pm_platform_helper "$DIR/fm1-live"
 
 SPEEDS=(50 60 70 85 100 140 240)
 while true; do
