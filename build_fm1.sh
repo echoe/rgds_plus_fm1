@@ -52,6 +52,7 @@ pub struct Window {
     tex: Option<(Texture, usize, usize)>, canvas: WindowCanvas, pump: sdl2::EventPump, _pad: Vec<GameController>,
     _sdl: sdl2::Sdl, _video: sdl2::VideoSubsystem, _gc: sdl2::GameControllerSubsystem,
     panels: bool, vwin: (u32, u32),
+    top: u8, // panels mode only: 2 = zoomed LCD, 1 = mirror, 0 = off
     size: (usize, usize), open: bool, down: Vec<Key>, pressed: Vec<(Key, bool)>,
     mouse: (f32, f32), buttons: [bool; 2], wheel: f32, frame: Duration, last: Instant, cursor: bool, held: f32,
 }
@@ -62,6 +63,8 @@ impl Window {
         // BananaOS panels mode (launcher set SDL_BANANA_PANELS + evdev):
         // ONE native window over both panels, exactly as FFMM --native does.
         let panels = std::env::var_os("SDL_BANANA_PANELS").is_some_and(|v| !v.is_empty());
+        let top_env = std::env::var("FM1_TOP").unwrap_or_default().to_ascii_lowercase();
+        let top: u8 = match top_env.as_str() { "mirror" => 1, "off" | "black" | "none" => 0, _ => 2 };
         eprintln!("SDL video: {}, screens: {}, panels: {}", video.current_video_driver(), video.num_video_displays()?, panels);
         let gc = sdl.game_controller()?;
         let pad = (0..gc.num_joysticks()?).filter_map(|i| gc.open(i).ok()).collect();
@@ -75,7 +78,7 @@ impl Window {
             let win = video.window(title, b.width(), b.height()).position(b.x(), b.y()).fullscreen_desktop().build().map_err(|e| e.to_string())?;
             (win.into_canvas().build().map_err(|e| e.to_string())?, (b.width(), b.height()))
         };
-        Ok(Window { tex: None, canvas, pump: sdl.event_pump()?, _pad: pad, _sdl: sdl, _video: video, _gc: gc, panels, vwin, size: (w, h), open: true, down: vec![], pressed: vec![],
+        Ok(Window { tex: None, canvas, pump: sdl.event_pump()?, _pad: pad, _sdl: sdl, _video: video, _gc: gc, panels, vwin, top, size: (w, h), open: true, down: vec![], pressed: vec![],
             mouse: (0.0, 0.0), buttons: [false; 2], wheel: 0.0, frame: Duration::from_millis(33), last: Instant::now(), cursor: false, held: 0.0 })
     }
     pub fn update_with_buffer(&mut self, buf: &[u32], w: usize, h: usize) -> Result<(), String> {
@@ -91,15 +94,35 @@ impl Window {
         self.canvas.set_draw_color(sdl2::pixels::Color::RGB(0, 0, 0));
         self.canvas.clear();
         if self.panels {
-            self.canvas.copy(t, None, sdl2::rect::Rect::new(0, 0, w as u32, h as u32))?;
+            // Bottom (touch) panel = right half: full panel, unchanged.
             self.canvas.copy(t, None, sdl2::rect::Rect::new(w as i32, 0, w as u32, h as u32))?;
+            match self.top {
+                2 => {
+                    // Top panel = left half: zoomed firmware LCD.
+                    // LCD in the 1280x820 panel frame: (370, 42), 480x480.
+                    // Scaled by the actual frame size in case that ever changes.
+                    let src = sdl2::rect::Rect::new(
+                        (370.0 * w as f32 / 1280.0) as i32,
+                        (42.0 * h as f32 / 820.0) as i32,
+                        ((480.0 * w as f32 / 1280.0) as u32).max(1),
+                        ((480.0 * h as f32 / 820.0) as u32).max(1));
+                    // Largest square that fits the top half, centred.
+                    let side = w.min(h) as u32;
+                    let dst = sdl2::rect::Rect::new(((w - side as usize) / 2) as i32, 0, side, side);
+                    self.canvas.copy(t, Some(src), Some(dst))?;
+                }
+                1 => { // mirror (previous behaviour)
+                    self.canvas.copy(t, None, sdl2::rect::Rect::new(0, 0, w as u32, h as u32))?;
+                }
+                _ => {} // off: left half stays at the cleared black
+            }
         } else {
             self.canvas.copy(t, None, None)?;
         }
         if self.cursor {
             // Gamepad pointer: a ring-like square, dark outline around yellow
             let (x, y, r) = (self.mouse.0 as i32, self.mouse.1 as i32, (w as i32 / 80).max(6));
-            let offs: &[i32] = if self.panels { &[0, w as i32] } else { &[0] };
+            let offs: &[i32] = if self.panels { &[w as i32] } else { &[0] };
             for off in offs {
                 for (d, col) in [(0, (0, 0, 0)), (1, (255, 220, 0)), (2, (255, 220, 0)), (3, (0, 0, 0))] {
                     self.canvas.set_draw_color(sdl2::pixels::Color::RGB(col.0, col.1, col.2));
@@ -267,6 +290,9 @@ fn main() -> Result<(), String> {
     let sdl = sdl2::init()?;
     let video = sdl.video()?;
     let panels = std::env::var_os("SDL_BANANA_PANELS").is_some_and(|v| !v.is_empty());
+    let fm1_top = std::env::var("FM1_TOP").unwrap_or_default().to_ascii_lowercase();
+    let logo_top = !matches!(fm1_top.as_str(), "mirror" | "off" | "black" | "none");
+    let mirror_top = fm1_top == "mirror";
     let (mut c, vwin) = if panels {
         let b = video.display_bounds(0)?;
         let win = video.window("FM1", b.width(), b.height()).build().map_err(|e| e.to_string())?;
@@ -284,6 +310,8 @@ fn main() -> Result<(), String> {
     let tc = c.texture_creator();
     let ttf = sdl2::ttf::init().map_err(|e| e.to_string())?;
     let font = ttf.load_font("font.ttf", 22)?;
+    let mid_font = ttf.load_font("font.ttf", 32)?;
+    let logo_font = ttf.load_font("font.ttf", 72)?;
     let gc = sdl.game_controller()?;
     let _pads: Vec<_> = (0..gc.num_joysticks()?).filter_map(|i| gc.open(i).ok()).collect();
     let mut pump = sdl.event_pump()?;
@@ -292,7 +320,45 @@ fn main() -> Result<(), String> {
     let mut draw = |status: &str, names: &[String], sel: usize| {
         c.set_draw_color(Color::RGB(16, 18, 24));
         c.clear();
-        let offs: &[i32] = if panels { &[0, 640] } else { &[0] };
+        if panels && logo_top {
+            // Top panel (left half in side mode): logo + selected firmware,
+            // instead of a second copy of the list.
+            c.set_draw_color(Color::RGB(30, 18, 46));
+            let _ = c.fill_rect(Rect::new(0, 0, 640, 480));
+            c.set_draw_color(Color::RGB(255, 190, 60));
+            let _ = c.fill_rect(Rect::new(0, 0, 640, 6));
+            let _ = c.fill_rect(Rect::new(0, 474, 640, 6));
+            c.set_draw_color(Color::RGB(90, 230, 140));
+            let _ = c.fill_rect(Rect::new(48, 195, 544, 3));
+            for (i, bh) in [18_u32, 34, 26, 42, 30, 48, 36, 22, 40, 28, 16, 32, 44, 24].iter().enumerate() {
+                c.set_draw_color(if i % 3 == 0 { Color::RGB(90, 230, 140) } else { Color::RGB(255, 190, 60) });
+                let _ = c.fill_rect(Rect::new(72 + i as i32 * 34, 325 - *bh as i32, 18, *bh));
+            }
+            macro_rules! centered {
+                ($canvas:expr, $tc:expr, $font:expr, $s:expr, $cx:expr, $y:expr, $col:expr) => {{
+                    if let Ok(t) = $font.render($s).blended($col).map_err(|e| e.to_string()).and_then(|f| $tc.create_texture_from_surface(f).map_err(|e| e.to_string())) {
+                        let q = t.query();
+                        let w = q.width.min(560);
+                        let _ = $canvas.copy(&t, None, Rect::new($cx - (w / 2) as i32, $y, w, q.height));
+                    }
+                }};
+            }
+            let sel_name: String = names.get(sel).map(|s| s.chars().take(26).collect::<String>()).unwrap_or_else(|| "No firmware selected".to_string());
+            let count_line = format!("{} FIRMWARE{} AVAILABLE", names.len(), if names.len() == 1 { "" } else { "S" });
+            centered!(c, tc, logo_font, "FM-1", 320, 55, Color::RGB(255, 190, 60));
+            centered!(c, tc, mid_font, "E M U L A T O R", 320, 145, Color::RGB(220, 220, 220));
+            centered!(c, tc, mid_font, sel_name.as_str(), 320, 215, Color::RGB(90, 230, 140));
+            centered!(c, tc, font, "A / TAP: LAUNCH", 320, 350, Color::RGB(220, 220, 220));
+            centered!(c, tc, font, "D-PAD OR STICK: SELECT", 320, 380, Color::RGB(170, 170, 170));
+            centered!(c, tc, font, "SELECT: SEE DOWNLOADED FIRMWARE", 320, 410, Color::RGB(255, 190, 60));
+            centered!(c, tc, font, count_line.as_str(), 320, 440, Color::RGB(170, 170, 170));
+        }
+
+        let offs: &[i32] = if panels && logo_top { &[640] }
+            else if panels && mirror_top { &[0, 640] }
+            else if panels { &[] }
+            else { &[0] };
+
         for off in offs {
             let off = *off;
             let mut text = |s: &str, x: i32, y: i32, col: Color| {
