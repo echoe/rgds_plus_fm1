@@ -16,6 +16,15 @@ shopt -s nullglob
 # ---- 2. Emulator source, pinned --------------------------------------------
 [ -d fm1-emu ] || git clone https://github.com/joakimeriksson/fm1-emu
 git -C fm1-emu checkout -qf 80943d6
+git -C fm1-emu reset --hard -q 80943d6
+rm -rf fm1-emu/train; mkdir -p fm1-emu/train fm1-emu/crates/minifb-sdl/src fm1-menu/src
+if ! grep -q "let mut grab: Option<Ctl> = None;" fm1-emu/crates/fm1-live/src/main.rs; then
+    echo "ERROR: fm1-live main.rs is not pristine after reset"
+    git -C fm1-emu rev-parse HEAD
+    git -C fm1-emu status --porcelain
+    grep -n "struct Grab\|let mut grab" fm1-emu/crates/fm1-live/src/main.rs || true
+    exit 1
+fi
 rm -rf fm1-emu/train; mkdir -p fm1-emu/train fm1-emu/crates/minifb-sdl/src fm1-menu/src
 n=0; for f in "$@"; do n=$((n+1)); cp "$f" "fm1-emu/train/$n.fwsc"; done
 
@@ -55,9 +64,11 @@ pub struct Window {
     top: u8, // panels mode only: 2 = zoomed LCD, 1 = mirror, 0 = off
     size: (usize, usize), open: bool, down: Vec<Key>, pressed: Vec<(Key, bool)>,
     mouse: (f32, f32), buttons: [bool; 2], wheel: f32, frame: Duration, last: Instant, cursor: bool, held: f32,
+    touches: Vec<((i64, i64), (f32, f32))>, primary_touch: Option<(i64, i64)>,
 }
 impl Window {
     pub fn new(title: &str, w: usize, h: usize, _o: WindowOptions) -> Result<Self, String> {
+        let _ = sdl2::hint::set("SDL_TOUCH_MOUSE_EVENTS", "0");
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
         // BananaOS panels mode (launcher set SDL_BANANA_PANELS + evdev):
@@ -79,7 +90,7 @@ impl Window {
             (win.into_canvas().build().map_err(|e| e.to_string())?, (b.width(), b.height()))
         };
         Ok(Window { tex: None, canvas, pump: sdl.event_pump()?, _pad: pad, _sdl: sdl, _video: video, _gc: gc, panels, vwin, top, size: (w, h), open: true, down: vec![], pressed: vec![],
-            mouse: (0.0, 0.0), buttons: [false; 2], wheel: 0.0, frame: Duration::from_millis(33), last: Instant::now(), cursor: false, held: 0.0 })
+            mouse: (0.0, 0.0), buttons: [false; 2], wheel: 0.0, frame: Duration::from_millis(33), last: Instant::now(), cursor: false, held: 0.0, touches: vec![], primary_touch: None })
     }
     pub fn update_with_buffer(&mut self, buf: &[u32], w: usize, h: usize) -> Result<(), String> {
         if self.tex.as_ref().map_or(true, |t| (t.1, t.2) != (w, h)) {
@@ -119,7 +130,7 @@ impl Window {
         } else {
             self.canvas.copy(t, None, None)?;
         }
-        if self.cursor {
+        if self.cursor && self.touches.is_empty() {
             // Gamepad pointer: a ring-like square, dark outline around yellow
             let (x, y, r) = (self.mouse.0 as i32, self.mouse.1 as i32, (w as i32 / 80).max(6));
             let offs: &[i32] = if self.panels { &[w as i32] } else { &[0] };
@@ -128,6 +139,15 @@ impl Window {
                     self.canvas.set_draw_color(sdl2::pixels::Color::RGB(col.0, col.1, col.2));
                     self.canvas.draw_rect(sdl2::rect::Rect::new(x + *off - r + d, y - r + d, (2 * (r - d)) as u32, (2 * (r - d)) as u32))?;
                 }
+            }
+        }
+        // One ring per touching finger
+        for (_, (fx, fy)) in self.touches.clone() {
+            let (x, y, r) = (fx as i32, fy as i32, (w as i32 / 80).max(6));
+            let off: i32 = if self.panels { w as i32 } else { 0 };
+            for (d, col) in [(0, (0, 0, 0)), (1, (90, 230, 140)), (2, (90, 230, 140)), (3, (0, 0, 0))] {
+                self.canvas.set_draw_color(sdl2::pixels::Color::RGB(col.0, col.1, col.2));
+                self.canvas.draw_rect(sdl2::rect::Rect::new(x + off - r + d, y - r + d, (2 * (r - d)) as u32, (2 * (r - d)) as u32))?;
             }
         }
         self.canvas.present();
@@ -148,6 +168,14 @@ impl Window {
                 (lx % frame.0 as f32, ly)
             } else { (x as f32, y as f32) }
         };
+        let to_frame_norm = move |x: f32, y: f32| -> (f32, f32) {
+            // Finger coords are 0..1 over the window; in panels mode the
+            // touch panel is the right half, so fold x back onto one panel.
+            let lw = if panels { 2 * frame.0 } else { frame.0 };
+            let lx = x * lw as f32;
+            let lx = if panels && frame.0 > 0 { lx % frame.0 as f32 } else { lx };
+            (lx.clamp(0.0, (frame.0.max(1) - 1) as f32), (y * frame.1 as f32).clamp(0.0, (frame.1.max(1) - 1) as f32))
+        };
         for e in self.pump.poll_iter() {
             match e {
                 Event::Quit { .. } => self.open = false,
@@ -156,11 +184,35 @@ impl Window {
                     self.pressed.push((k, repeat));
                 },
                 Event::KeyUp { scancode: Some(s), .. } => if let Some(k) = key(s) { self.down.retain(|d| *d != k); },
-                Event::MouseMotion { x, y, .. } => self.mouse = to_frame(x, y),
+                Event::MouseMotion { x, y, .. } => {
+                    if !self.panels && self.touches.is_empty() { self.mouse = to_frame(x, y); }
+                }
                 Event::MouseButtonDown { x, y, .. } | Event::MouseButtonUp { x, y, .. } => {
-                    self.mouse = to_frame(x, y);
+                    if !self.panels && self.touches.is_empty() { self.mouse = to_frame(x, y); }
                 }
                 Event::MouseWheel { y, .. } => self.wheel += y as f32,
+                Event::FingerDown { touch_id, finger_id, x, y, .. } => {
+                    let p = to_frame_norm(x, y);
+                    let id = (touch_id, finger_id);
+                    if !self.touches.iter().any(|t| t.0 == id) { self.touches.push((id, p)); }
+                    if self.primary_touch.is_none() { self.primary_touch = Some(id); self.mouse = p; self.cursor = true; }
+                }
+                Event::FingerMotion { touch_id, finger_id, x, y, .. } => {
+                    let p = to_frame_norm(x, y);
+                    let id = (touch_id, finger_id);
+                    if let Some(t) = self.touches.iter_mut().find(|t| t.0 == id) { t.1 = p; } else { self.touches.push((id, p)); }
+                    if self.primary_touch == Some(id) { self.mouse = p; self.cursor = true; }
+                }
+                Event::FingerUp { touch_id, finger_id, .. } => {
+                    let id = (touch_id, finger_id);
+                    self.touches.retain(|t| t.0 != id);
+                    if self.primary_touch == Some(id) {
+                        match self.touches.first().cloned() {
+                            Some(t) => { self.primary_touch = Some(t.0); self.mouse = t.1; }
+                            None => self.primary_touch = None,
+                        }
+                    }
+                }
                 Event::ControllerButtonDown { button: Button::Start, .. } => {
                     if self._pad.iter().any(|p| p.button(Button::Back)) { self.open = false; }
                 }
@@ -177,6 +229,10 @@ impl Window {
                 _ => {}
             }
         }
+        let pinned = self.primary_touch.and_then(|id| {
+            self.touches.iter().find(|t| t.0 == id).map(|t| t.1)
+        });
+        if let Some(p) = pinned { self.mouse = p; }
         let m = self.pump.mouse_state();
         // D-pad or left stick moves the pointer, speeding up while held; A (reported as B) clicks
         use sdl2::controller::Axis;
@@ -195,14 +251,14 @@ impl Window {
             self.down.retain(|k| *k != Key::Space);
         }
         self.held = if dx == 0.0 && dy == 0.0 { 0.0 } else { (self.held + 1.0).min(20.0) };
-        if self.held > 0.0 || click {
+        if (self.held > 0.0 || click) && self.primary_touch.is_none() {
             self.cursor = true;
             let (w, h) = self.tex.as_ref().map_or(self.size, |t| (t.1, t.2));
             let step = (2.0 + self.held * 0.6) * w as f32 / 640.0;
             self.mouse.0 = (self.mouse.0 + dx.clamp(-1.0, 1.0) * step).clamp(0.0, w as f32 - 1.0);
             self.mouse.1 = (self.mouse.1 + dy.clamp(-1.0, 1.0) * step).clamp(0.0, h as f32 - 1.0);
         }
-        self.buttons = [m.left() || click, m.right()];
+        self.buttons = [m.left() || click || self.primary_touch.is_some(), m.right()];
     }
     pub fn is_open(&self) -> bool { self.open }
     pub fn get_size(&self) -> (usize, usize) { self.size }
@@ -215,6 +271,7 @@ impl Window {
     pub fn is_key_pressed(&self, k: Key, r: KeyRepeat) -> bool { self.get_keys_pressed(r).contains(&k) }
     pub fn get_mouse_down(&self, b: MouseButton) -> bool { self.buttons[b as usize] }
     pub fn get_mouse_pos(&self, _m: MouseMode) -> Option<(f32, f32)> { Some(self.mouse) }
+    pub fn get_touches(&self) -> Vec<((i64, i64), (f32, f32))> { self.touches.clone() }
     pub fn get_scroll_wheel(&self) -> Option<(f32, f32)> { (self.wheel != 0.0).then_some((0.0, self.wheel)) }
 }
 SHIM
@@ -243,6 +300,186 @@ fn decode_uncached(win: u64, pc: u32) -> Result<fm1_isa::Instruction, fm1_isa::D
 open(p,'w').write(s)
 PATCH
 )
+
+# ---- 4b. Multitouch: up to ten simultaneous pointers in fm1-live ------------
+(cd fm1-emu && python3 - <<'PATCH'
+p='crates/fm1-live/src/main.rs'; s=open(p).read()
+def rep(old, new):
+    global s
+    assert old in s, old[:70]
+    s = s.replace(old, new, 1)
+
+import re
+pat = r"    let mut grab: Option<Ctl> = None;[ \t]*\n    let mut was_pressed = false;[ \t]*\n    let mut mouse_vel = 0u8;[^\n]*\n    let \(mut last_y, mut drag_acc\) = \(0f32, 0f32\);[ \t]*\n"
+s, n = re.subn(
+    pat,
+    "    struct Grab { ctl: Option<Ctl>, last_y: f32, drag_acc: f32, vel: u8 }\n"
+    "    let mut grabs: std::collections::HashMap<(i64, i64), Grab> = Default::default();\n",
+    s,
+    count=1,
+)
+assert n == 1, "4b: grab declarations not found"
+
+
+new_mouse = '''        // ---- mouse / multitouch
+        let pos = mouse_pos(&win).map(|(x, y)| fit.to_panel(x, y));
+        let pressed = win.get_mouse_down(MouseButton::Left);
+
+        // Every finger reported by the shim. If there are no fingers, use
+        // the legacy mouse/gamepad pointer as pointer (-1, 0), preserving
+        // the previous single-pointer behaviour.
+        let mut pointers: Vec<((i64, i64), (f32, f32))> =
+            win.get_touches()
+                .iter()
+                .map(|(id, (x, y))| (*id, fit.to_panel(*x, *y)))
+                .collect();
+
+        if pointers.is_empty() && pressed {
+            if let Some(p) = pos {
+                pointers.push(((-1, 0), p));
+            }
+        }
+
+        pointers.truncate(10);
+        grabs.retain(|id, _| pointers.iter().any(|(pid, _)| pid == id));
+
+        for (id, (mx, my)) in &pointers {
+            if !grabs.contains_key(id) {
+                let ctl = panel::hit(*mx, *my);
+                let vel = if let Some(Ctl::Key(k)) = ctl {
+                    panel::key_vel(k, *my)
+                } else {
+                    100
+                };
+                grabs.insert(
+                    *id,
+                    Grab {
+                        ctl,
+                        last_y: *my,
+                        drag_acc: 0.0,
+                        vel,
+                    },
+                );
+                continue;
+            }
+
+            let g = grabs.get_mut(id).unwrap();
+
+            match g.ctl {
+                // Glissando: this finger follows across keys. On the same
+                // key, its height produces aftertouch pressure.
+                Some(Ctl::Key(k0)) => {
+                    if let Some(Ctl::Key(k)) = panel::hit(*mx, *my) {
+                        let v = panel::key_vel(k, *my);
+
+                        if k != k0 {
+                            g.ctl = Some(Ctl::Key(k));
+                            g.vel = v;
+                        } else if v.abs_diff(g.vel) >= 4 {
+                            g.vel = v;
+                            let _ = tx.send(Action::Pressure { id: k, vel: v });
+                        }
+                    }
+                }
+
+                Some(Ctl::Enc(i)) => {
+                    g.drag_acc += g.last_y - *my;
+
+                    while g.drag_acc >= DRAG_PER_CLICK {
+                        g.drag_acc -= DRAG_PER_CLICK;
+                        turn(i, 1, &mut enc_clicks, &mut turning);
+                    }
+
+                    while g.drag_acc <= -DRAG_PER_CLICK {
+                        g.drag_acc += DRAG_PER_CLICK;
+                        turn(i, -1, &mut enc_clicks, &mut turning);
+                    }
+                }
+
+                Some(Ctl::Pot) => {
+                    let v = (pot as f32 + (g.last_y - *my) * 4.0)
+                        .clamp(0.0, 1023.0) as u16;
+
+                    if v != pot {
+                        pot = v;
+                        turning[7] = 10;
+                        let _ = tx.send(Action::Adc { ch: 4, value: pot });
+                    }
+                }
+
+                _ => {}
+            }
+
+            g.last_y = *my;
+        }
+
+        if let Some((mx, my)) = pos {
+            if let Some((_, dy)) = win.get_scroll_wheel() {
+                match panel::hit(mx, my) {
+                    Some(Ctl::Enc(i)) => {
+                        scroll_acc[i] += dy;
+
+                        while scroll_acc[i] >= 1.0 {
+                            scroll_acc[i] -= 1.0;
+                            turn(i, 1, &mut enc_clicks, &mut turning);
+                        }
+
+                        while scroll_acc[i] <= -1.0 {
+                            scroll_acc[i] += 1.0;
+                            turn(i, -1, &mut enc_clicks, &mut turning);
+                        }
+                    }
+
+                    Some(Ctl::Pot) => {
+                        pot = (pot as f32 + dy * 24.0).clamp(0.0, 1023.0) as u16;
+                        turning[7] = 10;
+                        let _ = tx.send(Action::Adc { ch: 4, value: pot });
+                    }
+
+                    _ => {}
+                }
+            }
+        }
+'''
+
+start = s.index("        // ---- mouse\n")
+end_marker = "        was_pressed = pressed;\n"
+end = s.index(end_marker, start) + len(end_marker)
+s = s[:start] + new_mouse + s[end:]
+
+rep("""        if let Some(Ctl::Key(id) | Ctl::Btn(id)) = grab {
+            want[id as usize] = true;
+        }
+""", """        for g in grabs.values() {
+            if let Some(Ctl::Key(id) | Ctl::Btn(id)) = g.ctl {
+                want[id as usize] = true;
+            }
+        }
+""")
+
+rep("""                if want[id] && id >= 14 {
+                    // the mouse's key at its height, the computer keyboard's at 100
+                    let mouse = matches!(grab, Some(Ctl::Key(k)) if k as usize == id);
+                    let _ = tx.send(Action::KeyVel { vel: if mouse { mouse_vel } else { 100 } });
+                }
+""", """                if want[id] && id >= 14 {
+                    // A touching finger's key uses its height-derived velocity;
+                    // keyboard/controller keys use 100.
+                    let vel = grabs
+                        .values()
+                        .find_map(|g| match g.ctl {
+                            Some(Ctl::Key(k)) if k as usize == id => Some(g.vel),
+                            _ => None,
+                        })
+                        .unwrap_or(100);
+                    let _ = tx.send(Action::KeyVel { vel });
+                }
+""")
+
+open(p,'w').write(s)
+PATCH
+)
+
 
 # ---- 5. Firmware Hub menu ---------------------------------------------------
 cat > fm1-menu/Cargo.toml <<'EOF'

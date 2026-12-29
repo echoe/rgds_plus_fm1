@@ -32,7 +32,9 @@ You can also put this into a settings.txt within the /fm1emu/ folder. ... I thin
 
 ### Using the virtual FM1
 
-Use the touchscreen! Otherwise, there are gamepad controls using a pointer:
+Use the touchscreen, which supports multiple fingers!
+
+Otherwise, there are gamepad controls using a pointer:
 
 D-pad or left stick: Move the pointer, faster the longer you hold
 
