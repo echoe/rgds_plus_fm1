@@ -1,3 +1,7 @@
+## Credits:
+
+- Thanks, fm1-emu project. This script/repo just repackages that emulator for portmaster and dual screens with a few speed tweaks.
+
 ## To use:
 
 - Unzip the file
